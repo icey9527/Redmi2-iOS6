@@ -18,10 +18,16 @@
  * I2C read (qup_xfer in the kext, a fake in the host tests):
  *
  *   0x38  FocalTech: reg 0xbb name (EDT "EP0..." markers select the
- *         M06/M12 report formats), else reg 0xa6 firmware + 0xa8
- *         model/chip id, as in Linux edt-ft5x06.c and the wt86047
- *         driver in icey9527/ios-redmi2-msm8916 (patches 0151-0165,
- *         0311 for the real pins/rails).
+ *         M06/M12 report formats), else reg 0xa3 chip id + 0xa6
+ *         firmware + 0xa8 vendor id. The Redmi 2 part is an FT6436:
+ *         chip id 0x36 (FT6X36 family, downstream focaltech,5x06
+ *         driver and wt88047 DT: family-id 0x36, num-max-touches
+ *         10), and its 0xa8 is a panel vendor id, NOT an EDT model
+ *         id -- classifying it by the edt-ft5x06.c model table
+ *         would misread vendor 0x11 as M09 and 0x59 as Evervision
+ *         (axis swap). Only a non-FT6X36 chip id falls through to
+ *         that table. Pins/rails: icey9527/ios-redmi2-msm8916
+ *         patches 0151-0165, 0311 for the real pins/rails.
  *   0x4a, 0x4b  Atmel maXTouch: the information block at register
  *         0x0000 (family/variant/version/build, matrix size, object
  *         table), accepted only if its CRC24 checks out and a T9
@@ -68,17 +74,20 @@ enum ts_ft_fw {
 #define TS_FT_ADDR        0x38u
 #define TS_FT_REG_REPORT  0x00u
 #define TS_FT_CMD_M06     0xf9u
-#define TS_FT_REG_FW_ID   0xa6u   /* 2 bytes */
-#define TS_FT_REG_MODEL   0xa8u   /* chip/model id, 1 byte */
+#define TS_FT_REG_CHIP_ID 0xa3u   /* family id; FT6X36 (FT6436) = 0x36 */
+#define TS_FT_CHIP_FT6X36 0x36u
+#define TS_FT_REG_FW_ID   0xa6u   /* firmware version; 2 bytes read (EDT string) */
+#define TS_FT_REG_VENDOR  0xa8u   /* vendor id (EDT: model id), 1 byte */
 #define TS_FT_REG_NAME    0xbbu   /* 22 bytes read */
 #define TS_FT_NAME_LEN    22u
-#define TS_FT_MAX_POINTS  5u
-#define TS_FT_REPORT_LEN  33u     /* 3 + 5 * 6 */
+#define TS_FT_MAX_POINTS  10u     /* generic report slots (wt88047 DT) */
+#define TS_FT_M06_POINTS  5u
+#define TS_FT_REPORT_LEN  63u     /* max generic report: 3 + 10 * 6 */
 #define TS_FT_M06_LEN     26u     /* aa aa 1a, 2, 5 * 4, crc */
 
 #define TS_MXT_ADDR_LO    0x4au
 #define TS_MXT_ADDR_HI    0x4bu
-#define TS_MXT_MAX_OBJECTS 48u
+#define TS_MXT_MAX_OBJECTS 64u
 #define TS_MXT_T5         5u      /* GEN_MESSAGE */
 #define TS_MXT_T9         9u      /* TOUCH_MULTI */
 #define TS_MXT_T100       100u    /* TOUCH_MULTITOUCHSCREEN */
@@ -115,8 +124,9 @@ struct ts_identity {
     unsigned slots;           /* finger slots */
     /* FocalTech */
     enum ts_ft_fw ft_fw;
-    uint8_t ft_model;         /* reg 0xa8 */
-    uint8_t ft_fw_id[2];      /* reg 0xa6 */
+    uint8_t ft_chip_id;       /* reg 0xa3 (0 on the EDT name path) */
+    uint8_t ft_vendor_id;     /* reg 0xa8 (EDT model id) */
+    uint8_t ft_fw_id[2];      /* reg 0xa6, then 0xa7 */
     char ft_name[TS_FT_NAME_LEN + 1];   /* reg 0xbb, sanitised */
     /* Atmel maXTouch information block */
     uint8_t mxt_family, mxt_variant, mxt_version, mxt_build;
@@ -126,6 +136,9 @@ struct ts_identity {
     uint8_t mxt_touch_obj;    /* TS_MXT_T9 or TS_MXT_T100 */
     uint8_t mxt_rid_min, mxt_rid_max;   /* its report id range */
     uint16_t mxt_touch_addr;  /* T9/T100 object address (range regs) */
+    uint8_t mxt_xy_switch;    /* device swaps axes: max_x/max_y swapped */
+    uint8_t mxt_aux_ampl;     /* T100 aux byte offsets in a T5 message, */
+    uint8_t mxt_aux_area;     /* 0 when the config has no such byte */
 };
 
 /* One I2C transaction to a 7-bit address: write wlen bytes (the
@@ -144,16 +157,22 @@ int ts_probe(ts_i2c_fn i2c, void *ctx, const struct ts_board *board, struct ts_i
 /* FocalTech classification from the reg 0xbb name bytes alone:
  * TS_FT_M06 / TS_FT_M12, or TS_FT_UNKNOWN for the generic path. */
 enum ts_ft_fw ts_ft_classify_name(const uint8_t name[TS_FT_NAME_LEN]);
-/* Generic-path classification from the reg 0xa8 model byte
- * (TS_FT_M09 / TS_FT_EV / TS_FT_GENERIC). */
+/* Generic-path classification from the reg 0xa8 byte, EDT parts
+ * only: never apply this to an FT6X36, whose 0xa8 is a vendor id
+ * that can collide with the M09/Evervision model values. */
 enum ts_ft_fw ts_ft_classify_model(uint8_t model);
 
 /* Parses one FocalTech report (`len` bytes read from reg 0x00, or
  * from cmd 0xf9 for TS_FT_M06) into contacts. A slot is emitted
  * iff its event is down/contact, so a lift is a slot that
- * disappears, matching tscore.c. Returns the contact count, or -1
- * for a malformed report (bad M06 header/crc, count > 5). */
+ * disappears, matching tscore.c. Contacts outside max_x/max_y
+ * (either 0: unbounded) are dropped: on the Redmi 2 the strip
+ * below the panel (y 1280..1399, gen-vkeys panel-maxy 1400) is
+ * the capacitive buttons, not fingers. Returns the contact
+ * count, or -1 for a malformed report (bad M06 header/crc,
+ * generic count > TS_FT_MAX_POINTS, TS_FT_UNKNOWN). */
 int ts_ft_contacts(enum ts_ft_fw fw, const uint8_t *buf, unsigned len,
+                   uint16_t max_x, uint16_t max_y,
                    struct ts_contact *out, unsigned max);
 
 /* Atmel information block: validates the CRC24 over the first

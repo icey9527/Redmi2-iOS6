@@ -23,12 +23,16 @@ static int checks, failures;
 
 /* Fake bus: one FT part and/or one maXTouch part, register files. */
 struct fake {
-    int have_ft, have_mxt;
+    int have_ft, have_mxt, have_mxt_both;
     uint8_t ft_name[TS_FT_NAME_LEN];
-    uint8_t ft_fw[2], ft_model, ft_report[3];
+    uint8_t ft_fw[2], ft_chip, ft_vendor, ft_report[3];
+    uint8_t mxt_addr;       /* the one address the part answers */
     uint8_t mxt_info[7 + 6 * 8 + 3];
     unsigned mxt_info_len;
-    uint8_t mxt_range[4];   /* T9 range reply */
+    uint8_t mxt_range[4];   /* range reply, x then y LE16 */
+    uint8_t mxt_orient;     /* T9 orient byte (+9) */
+    uint8_t mxt_cfg;        /* T100 CFG1 byte (+1) */
+    uint8_t mxt_tchaux;     /* T100 TCHAUX byte (+3) */
 };
 
 static int fake_i2c(void *ctx, uint8_t addr, const uint8_t *w, unsigned wlen,
@@ -38,24 +42,50 @@ static int fake_i2c(void *ctx, uint8_t addr, const uint8_t *w, unsigned wlen,
     if (addr == TS_FT_ADDR && f->have_ft && wlen == 1) {
         if (w[0] == TS_FT_REG_NAME && rlen == TS_FT_NAME_LEN)
             memcpy(r, f->ft_name, rlen);
+        else if (w[0] == TS_FT_REG_CHIP_ID && rlen == 1)
+            r[0] = f->ft_chip;
         else if (w[0] == TS_FT_REG_FW_ID && rlen == 2)
             memcpy(r, f->ft_fw, rlen);
-        else if (w[0] == TS_FT_REG_MODEL && rlen == 1)
-            r[0] = f->ft_model;
+        else if (w[0] == TS_FT_REG_VENDOR && rlen == 1)
+            r[0] = f->ft_vendor;
         else if (w[0] == TS_FT_REG_REPORT && rlen == 3)
             memcpy(r, f->ft_report, rlen);
         else
             return -1;
         return 0;
     }
-    if ((addr == TS_MXT_ADDR_LO || addr == TS_MXT_ADDR_HI) && f->have_mxt && wlen == 2) {
+    if (f->have_mxt && wlen == 2 &&
+        (addr == f->mxt_addr || (f->have_mxt_both &&
+                                 (addr == TS_MXT_ADDR_LO || addr == TS_MXT_ADDR_HI)))) {
         unsigned reg = w[0] | w[1] << 8;
         if (reg + rlen <= f->mxt_info_len) {
             memcpy(r, f->mxt_info + reg, rlen);
             return 0;
         }
-        if (rlen == 4) {   /* T9 range */
+        /* Touch object at 0x120 in the blocks built below. */
+        unsigned off = reg - 0x120;
+        if (rlen == 4 && off == 18) {          /* T9 range */
             memcpy(r, f->mxt_range, 4);
+            return 0;
+        }
+        if (rlen == 2 && off == 13) {          /* T100 xrange */
+            memcpy(r, f->mxt_range, 2);
+            return 0;
+        }
+        if (rlen == 2 && off == 24) {          /* T100 yrange */
+            memcpy(r, f->mxt_range + 2, 2);
+            return 0;
+        }
+        if (rlen == 1 && off == 9) {           /* T9 orient */
+            r[0] = f->mxt_orient;
+            return 0;
+        }
+        if (rlen == 1 && off == 1) {           /* T100 CFG1 */
+            r[0] = f->mxt_cfg;
+            return 0;
+        }
+        if (rlen == 1 && off == 3) {           /* T100 TCHAUX */
+            r[0] = f->mxt_tchaux;
             return 0;
         }
         return -1;
@@ -82,14 +112,32 @@ static void build_mxt(struct fake *f, uint8_t family, uint8_t variant)
     uint32_t crc = ts_mxt_crc24(b, n);
     b[n] = crc; b[n + 1] = crc >> 8; b[n + 2] = crc >> 16;
     f->mxt_info_len = n + 3;
+    if (!f->mxt_addr)
+        f->mxt_addr = TS_MXT_ADDR_LO;
     /* range 719 x 1279 */
     f->mxt_range[0] = 719 & 0xff; f->mxt_range[1] = 719 >> 8;
     f->mxt_range[2] = 1279 & 0xff; f->mxt_range[3] = 1279 >> 8;
 }
 
+/* Same block with a T100 (12 report ids: 2 reserved + 10 slots)
+ * in place of the T9. */
+static void build_mxt_t100(struct fake *f)
+{
+    build_mxt(f, 0xa2, 0x07);
+    uint8_t *b = f->mxt_info;
+    b[7 + 12] = 100;      /* third object type */
+    b[7 + 12 + 5] = 12;   /* its report ids */
+    unsigned n = 7 + 18;
+    uint32_t crc = ts_mxt_crc24(b, n);
+    b[n] = crc; b[n + 1] = crc >> 8; b[n + 2] = crc >> 16;
+}
+
 static void test_probe_focaltech_generic(void)
 {
-    struct fake f = { .have_ft = 1, .ft_model = 0x64 };
+    /* FT6436: chip id 0x36 at 0xa3, vendor id at 0xa8. Vendor
+     * 0x11 and 0x59 are EDT M09/Evervision model values; on this
+     * chip they must not select those families (or swap axes). */
+    struct fake f = { .have_ft = 1, .ft_chip = 0x36, .ft_vendor = 0x11 };
     memcpy(f.ft_name, "\x00\x00FT6436", 8);
     f.ft_fw[0] = 0x12; f.ft_fw[1] = 0x34;
     struct ts_identity id;
@@ -97,11 +145,20 @@ static void test_probe_focaltech_generic(void)
     EQ(id.vendor, TS_VENDOR_FOCALTECH);
     EQ(id.i2c_addr, 0x38);
     EQ(id.ft_fw, TS_FT_GENERIC);
-    EQ(id.ft_model, 0x64);
+    EQ(id.ft_chip_id, 0x36);
+    EQ(id.ft_vendor_id, 0x11);
     EQ(id.ft_fw_id[0], 0x12);
-    EQ(id.slots, 5);
+    EQ(id.slots, 10);
     EQ(id.max_x, 719);
     EQ(id.max_y, 1279);
+    f.ft_vendor = 0x59;
+    EQ(ts_probe(fake_i2c, &f, &ts_board_redmi2, &id), 0);
+    EQ(id.ft_fw, TS_FT_GENERIC);
+    /* A non-FT6X36 chip still goes through the EDT model table. */
+    f.ft_chip = 0x06;
+    EQ(ts_probe(fake_i2c, &f, &ts_board_redmi2, &id), 0);
+    EQ(id.ft_fw, TS_FT_EV);
+    EQ(id.slots, 10);
 }
 
 static void test_probe_focaltech_m06(void)
@@ -111,9 +168,11 @@ static void test_probe_focaltech_m06(void)
     struct ts_identity id;
     EQ(ts_probe(fake_i2c, &f, &ts_board_redmi2, &id), 0);
     EQ(id.ft_fw, TS_FT_M06);
+    EQ(id.slots, 5);
     memcpy(f.ft_name, "EP0700M12", 9);        /* marker at +0 */
     EQ(ts_probe(fake_i2c, &f, &ts_board_redmi2, &id), 0);
     EQ(id.ft_fw, TS_FT_M12);
+    EQ(id.slots, 5);
     EQ(ts_ft_classify_model(0x35), TS_FT_M09);
     EQ(ts_ft_classify_model(0x59), TS_FT_EV);
 }
@@ -136,6 +195,22 @@ static void test_probe_atmel(void)
     EQ(id.slots, 10);
     EQ(id.max_x, 719);
     EQ(id.max_y, 1279);
+    /* CRC24 pinned to a vector computed from atmel_mxt_ts.c, not
+     * from ts_mxt_crc24 itself: the block above checksums to
+     * 0x39fc16, stored little-endian. Odd length pads with 0. */
+    EQ(ts_mxt_crc24(f.mxt_info, 7 + 18), 0x39fc16);
+    EQ(f.mxt_info[25], 0x16);
+    EQ(f.mxt_info[26], 0xfc);
+    EQ(f.mxt_info[27], 0x39);
+    EQ(ts_mxt_crc24((const uint8_t[]){ 1, 2, 3 }, 3), 0x401);
+    /* Orient xy-switch: the device swaps axes, so the maxima
+     * swap to match its reports. */
+    f.mxt_orient = 1;
+    EQ(ts_probe(fake_i2c, &f, &ts_board_redmi2, &id), 0);
+    EQ(id.mxt_xy_switch, 1);
+    EQ(id.max_x, 1279);
+    EQ(id.max_y, 719);
+    f.mxt_orient = 0;
     /* Corrupt one object byte: CRC must reject it. */
     f.mxt_info[10] ^= 0xff;
     EQ(ts_probe(fake_i2c, &f, &ts_board_redmi2, &id), -1);
@@ -151,33 +226,54 @@ static void test_probe_none_and_both(void)
     build_mxt(&f, 0xa2, 0x07);
     EQ(ts_probe(fake_i2c, &f, &ts_board_redmi2, &id), -2);
     /* FT ACKs but report count is impossible: not trusted. */
-    struct fake g = { .have_ft = 1, .ft_model = 0x64 };
-    g.ft_report[2] = 9;
+    struct fake g = { .have_ft = 1, .ft_chip = 0x36, .ft_vendor = 0x64 };
+    g.ft_report[2] = 11;
     EQ(ts_probe(fake_i2c, &g, &ts_board_redmi2, &id), -1);
+    /* Atmel answering at both addresses is also "both". */
+    struct fake h = { .have_mxt = 1, .have_mxt_both = 1 };
+    build_mxt(&h, 0xa2, 0x07);
+    EQ(ts_probe(fake_i2c, &h, &ts_board_redmi2, &id), -2);
+    /* ...while the high address alone is a valid Atmel unit. */
+    h.have_mxt_both = 0;
+    h.mxt_addr = TS_MXT_ADDR_HI;
+    EQ(ts_probe(fake_i2c, &h, &ts_board_redmi2, &id), 0);
+    EQ(id.i2c_addr, 0x4b);
 }
 
 static void test_ft_contacts(void)
 {
     uint8_t buf[TS_FT_REPORT_LEN] = { 0 };
-    buf[2] = 2;
+    buf[2] = 3;
     /* slot 0 contact at 100,200; slot 1 down at 300,400 */
     buf[3] = (2 << 6) | (100 >> 8); buf[4] = 100 & 0xff;
     buf[5] = (0 << 4) | (200 >> 8); buf[6] = 200 & 0xff;
     buf[7] = 80; buf[8] = 5 << 4;
     buf[9] = (0 << 6) | (300 >> 8); buf[10] = 300 & 0xff;
     buf[11] = (1 << 4) | (400 >> 8); buf[12] = 400 & 0xff;
-    /* slot 2 up: not emitted; slots 3-4 unused (reserved) */
+    /* slot 2 up: not emitted. Slots 3-8 unused: half marked
+     * reserved, half left all-zero; neither may phantom. Slot 9
+     * contact at 700,1200: the generic report carries ten. */
     buf[15] = 1 << 6; buf[17] = 2 << 4;
-    buf[21] = 3 << 6; buf[27] = 3 << 6;
+    for (unsigned k = 3; k < 6; k++)
+        buf[3 + k * 6] = 3 << 6;
+    buf[3 + 9 * 6] = (2 << 6) | (700 >> 8); buf[3 + 9 * 6 + 1] = 700 & 0xff;
+    buf[3 + 9 * 6 + 2] = (9 << 4) | (1200 >> 8); buf[3 + 9 * 6 + 3] = 1200 & 0xff;
     struct ts_contact c[TS_MAX_CONTACTS];
-    EQ(ts_ft_contacts(TS_FT_GENERIC, buf, sizeof(buf), c, TS_MAX_CONTACTS), 2);
+    EQ(ts_ft_contacts(TS_FT_GENERIC, buf, sizeof(buf), 719, 1279, c, TS_MAX_CONTACTS), 3);
     EQ(c[0].slot, 0); EQ(c[0].x, 100); EQ(c[0].y, 200); EQ(c[0].z, 80); EQ(c[0].w, 5);
     EQ(c[1].slot, 1); EQ(c[1].x, 300); EQ(c[1].y, 400);
-    buf[2] = 6;
-    EQ(ts_ft_contacts(TS_FT_GENERIC, buf, sizeof(buf), c, TS_MAX_CONTACTS), -1);
+    EQ(c[2].slot, 9); EQ(c[2].x, 700); EQ(c[2].y, 1200);
+    /* Button strip below the panel (y to 1400) is not a finger. */
+    buf[3 + 9 * 6 + 2] = (9 << 4) | (1350 >> 8); buf[3 + 9 * 6 + 3] = 1350 & 0xff;
+    EQ(ts_ft_contacts(TS_FT_GENERIC, buf, sizeof(buf), 719, 1279, c, TS_MAX_CONTACTS), 2);
+    buf[2] = 11;
+    EQ(ts_ft_contacts(TS_FT_GENERIC, buf, sizeof(buf), 719, 1279, c, TS_MAX_CONTACTS), -1);
+    buf[2] = 0;
+    EQ(ts_ft_contacts(TS_FT_GENERIC, buf, sizeof(buf), 719, 1279, c, TS_MAX_CONTACTS), 0);
+    EQ(ts_ft_contacts(TS_FT_UNKNOWN, buf, sizeof(buf), 719, 1279, c, TS_MAX_CONTACTS), -1);
     /* Evervision swaps axes. */
     buf[2] = 1;
-    EQ(ts_ft_contacts(TS_FT_EV, buf, sizeof(buf), c, TS_MAX_CONTACTS), 2);
+    EQ(ts_ft_contacts(TS_FT_EV, buf, sizeof(buf), 719, 1279, c, TS_MAX_CONTACTS), 2);
     EQ(c[0].x, 200); EQ(c[0].y, 100);
 }
 
@@ -192,10 +288,10 @@ static void test_ft_m06(void)
         crc ^= buf[i];
     buf[TS_FT_M06_LEN - 1] = crc;
     struct ts_contact c[TS_MAX_CONTACTS];
-    EQ(ts_ft_contacts(TS_FT_M06, buf, sizeof(buf), c, TS_MAX_CONTACTS), 1);
+    EQ(ts_ft_contacts(TS_FT_M06, buf, sizeof(buf), 719, 1279, c, TS_MAX_CONTACTS), 1);
     EQ(c[0].slot, 3); EQ(c[0].x, 50); EQ(c[0].y, 60);
     buf[6] ^= 1;
-    EQ(ts_ft_contacts(TS_FT_M06, buf, sizeof(buf), c, TS_MAX_CONTACTS), -1);
+    EQ(ts_ft_contacts(TS_FT_M06, buf, sizeof(buf), 719, 1279, c, TS_MAX_CONTACTS), -1);
 }
 
 static void test_mxt_message(void)
@@ -216,13 +312,54 @@ static void test_mxt_message(void)
     EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 1);
     EQ(down[0], 1); EQ(slots[0].x, 719); EQ(slots[0].y, 1279);
     EQ(slots[0].w, 7); EQ(slots[0].z, 90);
-    /* Same again: no change. Release: clears. Other rid: ignored. */
+    /* Same again: no change. DETECT|RELEASE|PRESS is a merged
+     * release-then-repress: still down. A release message
+     * clears DETECT. Other rid: ignored. */
     EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 0);
-    msg[1] = 0xa0;   /* DETECT|RELEASE */
+    msg[1] = 0xe0;
+    EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 0);
+    EQ(down[0], 1);
+    msg[1] = 0x20;   /* RELEASE, no DETECT */
     EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 1);
     EQ(down[0], 0);
     msg[0] = 1;      /* T6 */
     EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 0);
+}
+
+static void test_mxt_t100(void)
+{
+    struct fake f = { .have_mxt = 1, .mxt_tchaux = 0x06 };  /* ampl+area */
+    build_mxt_t100(&f);
+    struct ts_identity id;
+    EQ(ts_probe(fake_i2c, &f, &ts_board_redmi2, &id), 0);
+    EQ(id.mxt_touch_obj, 100);
+    EQ(id.mxt_rid_min, 2);
+    EQ(id.mxt_rid_max, 13);
+    EQ(id.slots, 10);
+    EQ(id.max_x, 719);
+    EQ(id.max_y, 1279);
+    EQ(id.mxt_aux_ampl, 6);
+    EQ(id.mxt_aux_area, 7);
+    struct ts_contact slots[10] = { { 0 } };
+    uint8_t down[10] = { 0 };
+    /* rid 4 = first finger (2 reserved), DETECT|finger, aux bytes */
+    uint8_t msg[9] = { 4, 0x90, 100, 0, 200, 0, 55, 9, 0 };
+    EQ(ts_mxt_message(&id, msg, 8, slots, 10, down), 1);
+    EQ(down[0], 1); EQ(slots[0].x, 100); EQ(slots[0].y, 200);
+    EQ(slots[0].z, 55); EQ(slots[0].w, 9);
+    /* Unknown type: ignored, state kept. Hover: not a touch. */
+    msg[1] = 0xb0;
+    EQ(ts_mxt_message(&id, msg, 8, slots, 10, down), 0);
+    EQ(down[0], 1);
+    msg[1] = 0xc0;   /* DETECT|hovering */
+    EQ(ts_mxt_message(&id, msg, 8, slots, 10, down), 1);
+    EQ(down[0], 0);
+    /* SCRSTATUS rid: ignored. Short T100 message (6) is enough. */
+    msg[0] = 2; msg[1] = 0x90;
+    EQ(ts_mxt_message(&id, msg, 8, slots, 10, down), 0);
+    msg[0] = 4;
+    EQ(ts_mxt_message(&id, msg, 6, slots, 10, down), 1);
+    EQ(down[0], 1);
 }
 
 static void test_boards(void)
@@ -250,6 +387,7 @@ int main(void)
     test_ft_contacts();
     test_ft_m06();
     test_mxt_message();
+    test_mxt_t100();
     if (failures) {
         fprintf(stderr, "test_tsprobe: %d of %d checks failed\n", failures, checks);
         return 1;
