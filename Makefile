@@ -6,6 +6,12 @@
 #   make check      static checks on the ARM binary (header, no FP/NEON)
 #   make payload    out/payload.bin from payload/config + build info
 #   make bootimg STOCK=path/to/stock-boot.img [KERNEL=... DEVTREE=...]
+#                   KERNEL+DEVTREE alone (default payload/config) is the
+#                   kernel-only test: no rootfs, XNU waits for a root
+#                   device. A rootfs needs its config too: ROOTFS=... with
+#                   CONFIG=payload/config-root, RAMDISK=... with
+#                   CONFIG=payload/config-rd, card with config-sd
+#                   (docs/CI-BOOT-PACKAGE.md; pack refuses a mismatch)
 #   make xnu-inputs IPSW=... KEYS=...   decrypt + patch the iOS kernel (fw/n94)
 #                   out/surnia-shim-boot.img (for `fastboot boot`, never flash)
 
@@ -581,6 +587,8 @@ xnu-patch: $(N94)/kernelcache.patched
 	$(PYTHON) -I tools/kpatch.py patches/10B329-n94-uncached.kpatch $(N94)/kernelcache.patched \
 	    -o $(N94)/kernelcache.uncached
 	@echo "next: make bootimg STOCK=... KERNEL=$(N94)/kernelcache.patched DEVTREE=$(N94)/DeviceTree.n94ap.bin [RAMDISK=$(N94)/ramdisk.hfs]"
+	@echo "  (no RAMDISK/ROOTFS: kernel-only, expect 'Still waiting for root device';"
+	@echo "   RAMDISK needs CONFIG=payload/config-rd, ROOTFS= CONFIG=payload/config-root)"
 	@echo "  (debug: KERNEL=$(N94)/kernelcache.uncached IMG=$(OUT)/surnia-kdebug.img)"
 
 FORCE:

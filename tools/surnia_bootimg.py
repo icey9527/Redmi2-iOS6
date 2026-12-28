@@ -274,10 +274,61 @@ def cmd_info(args):
     return 0
 
 
+def check_root_route(payload, rootfs):
+    """The packed root image and the payload config must ask for each other.
+
+    A root filesystem reaches XNU as the md0 RAM disk, and only the
+    rd=md0 boot-arg makes IOFindBSDRoot mount it. Packing ROOTFS= (the
+    appended container) or a payload "ramdisk" entry (RAMDISK=) under a
+    config without rd=md0 -- the default payload/config, or config-sd --
+    leaves the kernel printing "Still waiting for root device" with the
+    root image sitting unused in RAM; asking for rd=md0 (config-root /
+    config-rd) with neither packed waits the same way for an md0 that
+    was never announced. Both are packaging mistakes, so refuse them
+    here rather than on the phone. The deliberate kernel-only smoke
+    test (kernel + devicetree, no root image, bootargs=-v) and the card
+    route (config-sd, no root image) pass: waiting for a root device is
+    the kernel-only test's expected end, and the card is the root.
+    """
+    names, bootargs = set(), ["-v"]     # the shim's defaults (payload.c)
+    if payload[:8] == b"SRNPAYL1":
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import mkpayload
+        try:
+            entries = mkpayload.parse(payload)
+        except Exception:
+            entries = []
+        for name, data, _flags, ok in entries:
+            if ok:
+                names.add(name)
+            if name == "config" and ok:
+                for line in data.decode(errors="replace").splitlines():
+                    line = line.split("#", 1)[0].strip()
+                    if line.startswith("bootargs="):
+                        bootargs = line[len("bootargs="):].split()
+    rd_md0 = "rd=md0" in bootargs
+    if rootfs and "kernel" not in names:
+        raise SystemExit("--rootfs but the payload carries no kernel: the shim would "
+                         "stay in M1 mode and never look at the root container "
+                         "(pack KERNEL= and DEVTREE= too)")
+    if (rootfs or "ramdisk" in names) and not rd_md0:
+        raise SystemExit("a root image is packed but the payload config's bootargs "
+                         f"({' '.join(bootargs) or 'empty'}) has no rd=md0: the kernel "
+                         "would wait for a root device and never mount it "
+                         "(use CONFIG=payload/config-root with ROOTFS=, or "
+                         "payload/config-rd with RAMDISK=)")
+    if rd_md0 and not rootfs and "ramdisk" not in names:
+        raise SystemExit("the payload config asks for rd=md0 but no root image is "
+                         "packed: there is no md0 to mount "
+                         "(add ROOTFS= or RAMDISK=, or use the default "
+                         "payload/config for the kernel-only waiting-for-root test)")
+
+
 def cmd_pack(args):
     stock = BootImage(read(args.stock))
     kernel = bytearray(read(args.kernel))
     ramdisk = read(args.ramdisk)
+    check_root_route(ramdisk, args.rootfs)
 
     if kernel[0x34:0x3c] != SHIM_MARK:
         raise SystemExit("--kernel is not a surnia shim image (no SRNSHIM1 marker at 0x34)")

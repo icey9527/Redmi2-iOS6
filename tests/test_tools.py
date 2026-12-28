@@ -198,7 +198,12 @@ class BootImageTests(unittest.TestCase):
             f.write(_stock(fake_zimage(0x3000, []), b"rd", dt))
         rd = os.path.join(self.d, "rd.bin")
         with open(rd, "wb") as f:
-            f.write(mkpayload.build([("config", b"xnu=1\n", 0)]))
+            # The RAM-root route as the Makefile packs it: kernel and
+            # devicetree in the payload, config-root's rd=md0 asking for
+            # the appended root container (check_root_route).
+            f.write(mkpayload.build([("config", b"xnu=1\nbootargs=rd=md0 -v\n", 0),
+                                     ("kernel", b"\xfe\xed" * 100, 0),
+                                     ("devicetree", b"\x00" * 100, 0)]))
         root = os.path.join(self.d, "root.pk")
         body = mkpayload.LZMA_MAGIC + struct.pack("<II", 1234, 0) + b"\x5d" + b"\0" * 300
         with open(root, "wb") as f:
@@ -228,6 +233,46 @@ class BootImageTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 sb.main(["pack", "--stock", stock, "--kernel", self.shim, "--ramdisk", rd, "--rootfs", root,
                          "-o", out])
+
+    def test_root_route_must_match_the_config(self):
+        # Kernel-only (the wt88047 smoke test): kernel + devicetree, no
+        # root image, default config's bootargs=-v. Packing must succeed;
+        # on the phone XNU then waits for a root device, by design.
+        # Every mismatch around it is refused at pack time instead of
+        # being discovered as that same wait on hardware.
+        dt = qcdt([downstream()])
+        stock = os.path.join(self.d, "stock.img")
+        with open(stock, "wb") as f:
+            f.write(_stock(fake_zimage(0x3000, []), b"rd", dt))
+        root = os.path.join(self.d, "root.pk")
+        with open(root, "wb") as f:
+            f.write(mkpayload.LZMA_MAGIC + struct.pack("<II", 1234, 0) + b"\x5d" + b"\0" * 300)
+        out = os.path.join(self.d, "o.img")
+
+        def pack(entries, *extra):
+            rd = os.path.join(self.d, "rd.bin")
+            with open(rd, "wb") as f:
+                f.write(mkpayload.build(entries))
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return sb.main(["pack", "--stock", stock, "--kernel", self.shim,
+                                "--ramdisk", rd, "-o", out, *extra])
+
+        kern = [("kernel", b"\xfe\xed" * 100, 0), ("devicetree", b"\x00" * 100, 0)]
+        plain = [("config", b"xnu=1\nbootargs=-v\nvideo_display=0\n", 0)] + kern
+        rd_cfg = [("config", b"xnu=1\nbootargs=rd=md0 -v\n", 0)] + kern
+        self.assertEqual(pack(plain), 0)                                # kernel-only
+        with self.assertRaises(SystemExit):                             # ROOTFS, no rd=md0
+            pack(plain, "--rootfs", root)
+        with self.assertRaises(SystemExit):                             # rd=md0, nothing packed
+            pack(rd_cfg)
+        with self.assertRaises(SystemExit):                             # RAMDISK entry, no rd=md0
+            pack(plain + [("ramdisk", b"hfs", 0)])
+        with self.assertRaises(SystemExit):                             # ROOTFS, no kernel
+            pack([("config", b"bootargs=rd=md0 -v\n", 0)], "--rootfs", root)
+        self.assertEqual(pack(rd_cfg + [("ramdisk", b"hfs", 0)]), 0)   # RAMDISK route
+        self.assertEqual(pack(rd_cfg, "--rootfs", root), 0)            # ROOTFS route
+        sd = [("config", b"bootargs=msmsd=2\n", 0)] + kern
+        self.assertEqual(pack(sd), 0)                                   # card route
 
     def test_rootfs_container_avoids_lk_holes(self):
         # LK reads a logo to download-buffer offset 0x8000000 after the

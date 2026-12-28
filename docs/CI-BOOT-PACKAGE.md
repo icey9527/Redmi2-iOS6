@@ -1,9 +1,11 @@
 # CI and the boot package: build in the open, assemble locally, boot from RAM
 
 This is the build-and-boot flow for the iOS 6.1.3 (10B329, n94) port on
-MSM8916 — surnia first, and the Redmi 2 (`wt86047`, 720×1280) on the
-same route. It exists so that no step ever needs a firmware binary to
-leave the machine that owns it, and no test ever needs a partition
+MSM8916 — surnia first, and the Redmi 2 (`wt88047` / `wt86047`,
+720×1280) on the same route. The M1 shim runs on the `wt88047`; the
+kernel-only package below is its next step. It exists so that no step
+ever needs a firmware binary to leave the machine that owns it, and
+no test ever needs a partition
 written to find out whether it works.
 
 The rule the whole flow follows: **CI builds what the repository
@@ -195,11 +197,66 @@ FocalTech/Atmel touch driver is host-tested only and not linked
 (docs/REDMI2-TOUCH.md), so a Redmi 2 boot on this kernelcache has
 display, not touchscreen (volume-up GPIO also unconfirmed).
 
+### Kernel-only first: no root filesystem, waiting is the pass
+
+Before either root route, the handover itself is tested with a payload
+that carries the kernel and **no root filesystem** — the step after M1
+on a new board (the Redmi 2 `wt88047`, where the shim already runs).
+This is the default config exactly as it stands, so neither `CONFIG=`,
+`RAMDISK=` nor `ROOTFS=` is passed. `kernelcache.patched`, not
+`.display`, on purpose: without the MSM8916 kexts there is no storage
+driver to probe the eMMC or the card (the SD kext's default `msmsd`
+mask is 3, both slots), so nothing can turn up as a root device and
+the wait below is unambiguous:
+
+```sh
+make bootimg STOCK=path/to/stock-boot.img \
+             KERNEL=fw/n94/kernelcache.patched \
+             DEVTREE=fw/n94/DeviceTree.n94ap.bin
+python3 -I tools/surnia_bootimg.py info out/surnia-shim-boot.img
+fastboot boot out/surnia-shim-boot.img        # RAM only; never flash
+```
+
+What `info` must show, and what each line proves:
+
+- `kernel … surnia shim` and the stock image's device trees (QCDT or
+  appended DTBs from **this phone's** `STOCK=`; a surnia stock image
+  does not carry the Redmi 2's trees).
+- Payload entries `config`, `build-info`, `kernel` (LZSS) and
+  `devicetree` — `tools/mkpayload.py` writes exactly those from
+  `config=$(CONFIG)`, `kernel=out/kernel.lzss` and
+  `devicetree=$(DEVTREE)`. **No `ramdisk` entry and no
+  `root container appended` line**: nothing in the image can serve as
+  a root filesystem, which is the point of the test.
+- The config inside is `payload/config`: `xnu=1`, `xnu_wait=5`,
+  `bootargs=-v` (no `rd=`, no `msmsd=`), `video_display=0`,
+  `watchdog=0`.
+
+Expected run: the shim screen and its 5 s countdown (any key cancels
+and stays in the shim), two buzzes at the jump, then XNU's verbose
+text console — `video_display=0` is what makes it visible; at the
+shim's graphics default (`1`) the kernel drew nothing until a panic
+(runs 36–41) and this test would look like a frozen shim. The log
+ends at **`Still waiting for root device`** (after `Waiting on …`),
+repeated as IOFindBSDRoot retries: with no `RAMDisk` in the memory
+map, no `rd=md0` and no storage driver, there is no root device to
+find. **That wait is the pass condition** for the handover — kernel
+entry, device tree, boot_args and console all worked — not a hang to
+debug, and no launchd/SpringBoard follows it. Neither `deadline=` nor
+`watchdog=` ends it (both are shim-side / deliberately off); hold
+Power alone ~9 s for the PMIC warm reset, then `fastboot boot` the
+same image again to read the post-mortem kernel log, or
+`fastboot reboot` back to stock Android.
+
+### Then a root filesystem: RAM or card
+
 Root filesystem, one of the two RAM/card routes. The two routes use
 **different payload configs** — the default `payload/config` has no
 `rd=` boot-arg and roots from neither, so passing `ROOTFS=` (or a
 card) with the default config leaves the kernel waiting for a root
-device:
+device, exactly as in the kernel-only test but now by mistake.
+`tools/surnia_bootimg.py pack` refuses that mismatch, and its mirror
+(`rd=md0` asked for with no root image packed), at pack time:
 
 - **RAM root:** `tools/build_rootfs.sh path/to.ipsw path/to/keys.json fw/rootfs` makes
   `fw/rootfs/root.hfs` (its fstab roots from `/dev/md0`). Pass it as
@@ -318,9 +375,11 @@ starts:
 - [ ] Bootloader already unlocked (or backup taken knowing unlock wipes)
 - [ ] CI: `ios6` green on the commit being tested; `ios6-macos`
       completed green too, or its lag is understood (queue, not code)
-- [ ] Route and config match: RAM root = `ROOTFS=` +
-      `payload/config-root`; card root = `tools/sdroot.sh` image +
-      `payload/config-sd`, no `ROOTFS=`
+- [ ] Route and config match: kernel-only = `KERNEL=` + `DEVTREE=`,
+      default `payload/config`, no `RAMDISK=`/`ROOTFS=` (ends at
+      "Still waiting for root device", by design); RAM root =
+      `ROOTFS=` + `payload/config-root`; card root =
+      `tools/sdroot.sh` image + `payload/config-sd`, no `ROOTFS=`
 - [ ] Card route only: card identified in `diskutil list` by size/name,
       disk number checked twice before `dd`
 - [ ] Image assembled locally; `surnia_bootimg.py info` sane; hash,

@@ -16,5 +16,21 @@ xnu_wait=5
 # Power alone ~9 s: the shim programs that as a PMIC warm reset (RAM kept),
 # and the next shim boot shows what the kernel left behind.
 watchdog=0
-# Kernel command line. -v: verbose boot on the screen.
+# Kernel command line. -v: verbose boot on the screen. No rd= and no
+# msmsd=: this default config packs no root filesystem, so a payload with
+# KERNEL/DEVTREE but no RAMDISK/ROOTFS is the kernel-only smoke test --
+# XNU runs and then waits, printing "Still waiting for root device".
+# That wait is the expected end of that test, not a hang to debug; it
+# ends only with the Power hold above (deadline= and watchdog= do not
+# apply after the jump). For a root filesystem use payload/config-root
+# (ROOTFS=, rd=md0), payload/config-rd (RAMDISK=, rd=md0) or
+# payload/config-sd (card root, msmsd=2): tools/surnia_bootimg.py pack
+# refuses a root image whose config does not ask for it, and vice versa.
 bootargs=-v
+# Text-mode console (boot_args Video.v_display = 0), as in config-rd and
+# config-root: the verbose log, including the waiting-for-root lines,
+# is drawn from the start. The shim default is 1 (graphics), under which
+# the kernel drew nothing until a panic (runs 36-41), so without this
+# line the kernel-only test above would look like a frozen shim screen.
+# No effect when the payload carries no kernel (M1 shim-only boot).
+video_display=0
