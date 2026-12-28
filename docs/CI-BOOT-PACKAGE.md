@@ -117,31 +117,83 @@ phone.
 
 ## Assembling the package locally
 
-On a Mac (the root filesystem steps are macOS-only) with
-`arm-none-eabi-gcc` (Homebrew), clang/Xcode, Python 3, `xz` (the RAM
-root is LZMA-packed) and `fastboot`. Inputs you supply, none of
-which are committed or uploaded: the iOS 6.1.3 IPSW and its keys
-JSON, and the phone's stock `boot.img`. Everything derived from them
+Two different host requirements, do not conflate them:
+
+- **The kernelcache alone** (`make xnu-inputs` + `make kext`, ending
+  at `fw/n94/kernelcache.display`) is plain POSIX work and runs on
+  macOS, on Linux, and therefore in WSL2. It needs GNU make, a POSIX
+  shell, Python 3 (standard library only), `unzip`, `openssl` (IMG3
+  AES), `curl` (`make gpufw`, below) and `arm-none-eabi-gcc`/`-nm`/
+  `-objcopy`; clang only for `make check`'s lint. Ubuntu:
+  `apt install gcc-arm-none-eabi clang libclang-rt-dev unzip curl
+  openssl xz-utils` (the first three are what CI proves). Native
+  Windows is not a route: the Makefile recipes are `sh`, not
+  cmd/PowerShell, and nothing here is tested under MSYS2/Cygwin --
+  use WSL2, which is the Linux route.
+- **The whole boot package** is macOS-only, and WSL2 does not change
+  that: `tools/build_rootfs.sh`, `tools/sdroot.sh` and
+  `tools/rootfs_add_mon.sh` need `hdiutil`/`ditto`/`plutil`, and
+  `make keybag hidd` needs Xcode's `xcrun clang`/`ld` (the
+  `surnia-userland-<sha>` CI artifact carries those two binaries if
+  the Mac is only for the root filesystem). `xz` (RAM root) and
+  `fastboot` are needed at packaging/boot time, not for the
+  kernelcache.
+
+Inputs you supply, none of which are committed or uploaded: the
+iPhone4,1 iOS 6.1.3 (10B329, n94) restore IPSW
+(`iPhone4,1_6.1.3_10B329_Restore.ipsw`), its ipsw.me v4 keys JSON
+(BrightonMaps 10B329, iPhone4,1), and the phone's own stock
+`boot.img`. No other IPSW works: `make xnu-inputs` unzips exactly
+`kernelcache.release.n94`,
+`Firmware/all_flash/all_flash.n94ap.production/DeviceTree.n94ap.img3`,
+`048-2516-005.dmg` (restore ramdisk) and `applelogo@2x.s5l8940x.img3`
+from it, and `tools/img3.py` looks each key up by that filename and
+refuses a KBAG mismatch, so a wrong-build keys file stops instead
+of decrypting garbage (the kernelcache's Adler-32 is checked too).
+The root filesystem additionally needs the same JSON's
+`RootFileSystem` entry for `048-2613-005.dmg`. Everything derived
 lands in `fw/` or `out/`, both gitignored. Do not distribute the
 assembled image: it contains Apple kernel/rootfs material and the
 phone's device trees.
 
 ```sh
-make test && make check                 # same gates as CI, locally
-make xnu-inputs IPSW=path/to.ipsw KEYS=path/to/keys.json
+# macOS: make test && make check       # same gates as CI, locally
+# Linux/WSL2: the full suite needs NEON + CoreMedia (arm64 Mac);
+# the portable half is the local gate there:
+make test PORTABLE=1 HOSTCC=clang && make check
+make xnu-inputs IPSW=path/to/iPhone4,1_6.1.3_10B329_Restore.ipsw \
+                KEYS=path/to/keys-iPhone4,1-10B329.json
                                         # fw/n94/: kernelcache.macho,
                                         # DeviceTree.n94ap.bin, ramdisk.hfs,
-                                        # kernelcache.patched/.uncached,
-                                        # kernel.syms (tools/ksyms.py;
-                                        # surniamon names kernel frames
-                                        # from it, via the rootfs)
+                                        # bootlogo, kernelcache.patched/
+                                        # .uncached, kernel.syms
+                                        # (tools/ksyms.py; surniamon names
+                                        # kernel frames from it, via rootfs)
+make gpufw                              # fw/gpu/a300_{pm4,pfp}.fw from
+                                        # linux-firmware (curl, network);
+                                        # the audio kext embeds them, so a
+                                        # clean tree fails `make kext`
+                                        # without this -- not Apple material
 make kext                               # fw/n94/kernelcache.display
-                                        # (patched kernel + msmfb/msmaudio/msmio)
-make mon keybag hidd                    # userland helpers for the rootfs;
+                                        # (patched kernel + msmfb/msmaudio/msmio;
+                                        # intermediates out/kernelcache.msmfb
+                                        # and out/kernelcache.audio)
+make mon keybag hidd                    # userland helpers for the rootfs
+                                        # (keybag/hidd: macOS/Xcode only);
                                         # build_rootfs.sh step 8 installs
                                         # them (and kernel.syms), so they
                                         # must exist before it runs
 ```
+
+`fw/n94/kernelcache.display` is the file to pass as `KERNEL=` to
+`make bootimg` below, on surnia and on the Redmi 2 alike (the
+display kext reads the panel geometry LK left running, 540x960 or
+720x1280); `kernelcache.patched` is the same kernel without the
+three MSM8916 kexts, and `.uncached` is the debug variant. Note
+what `.display` does not yet contain for the Redmi 2: its
+FocalTech/Atmel touch driver is host-tested only and not linked
+(docs/REDMI2-TOUCH.md), so a Redmi 2 boot on this kernelcache has
+display, not touchscreen (volume-up GPIO also unconfirmed).
 
 Root filesystem, one of the two RAM/card routes. The two routes use
 **different payload configs** — the default `payload/config` has no
@@ -149,7 +201,7 @@ Root filesystem, one of the two RAM/card routes. The two routes use
 card) with the default config leaves the kernel waiting for a root
 device:
 
-- **RAM root:** `tools/build_rootfs.sh IPSW KEYS fw/rootfs` makes
+- **RAM root:** `tools/build_rootfs.sh path/to.ipsw path/to/keys.json fw/rootfs` makes
   `fw/rootfs/root.hfs` (its fstab roots from `/dev/md0`). Pass it as
   `ROOTFS=` with `CONFIG=payload/config-root` (`rd=md0`); it is
   LZMA-packed and appended past what LK reads, found by the shim in
