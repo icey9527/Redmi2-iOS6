@@ -1,0 +1,153 @@
+name: ios6
+
+# Surnia-route CI for the iOS 6.1.3 port (MSM8916; surnia / Redmi 2).
+#
+# This builds only what this repository itself contains. The patched
+# kernelcache, the Apple device tree, the root filesystem and the final
+# boot image all need inputs that are never committed (fw/: the IPSW,
+# its keys, the phone's own stock boot.img), so they are assembled
+# locally; see docs/CI-BOOT-PACKAGE.md. Nothing is uploaded anywhere
+# except GitHub's own artifact store, and the token is read-only:
+# this workflow cannot push, tag, release or comment.
+
+on:
+  push:
+    branches: [debug/ios6]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios6-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shim:
+    # The freestanding shim, the monitor and the kext objects are plain
+    # arm-none-eabi work; Ubuntu's packaged toolchain is enough and
+    # much faster to get than Homebrew's (see the xnu workflow in
+    # icey9527/ios-redmi2-msm8916 for what brew stalls cost there).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Refuse proprietary inputs
+        run: |
+          # fw/ and *.img are gitignored on purpose. If either ever
+          # reaches the checkout, stop before it can reach an artifact.
+          if [ -e fw ]; then
+            echo "::error::fw/ is present in the checkout; it must never be committed"
+            exit 1
+          fi
+          if git ls-files | grep -E '\.(img|ipsw|dmg)$|kernelcache'; then
+            echo "::error::a firmware image is tracked in git; refusing to build"
+            exit 1
+          fi
+          echo "checkout carries no firmware inputs"
+
+      - name: Install the cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            gcc-arm-none-eabi clang
+          arm-none-eabi-gcc --version | head -1
+          clang --version | head -1
+          python3 --version
+
+      - name: Build the shim and check it
+        run: |
+          make -j"$(nproc)"
+          make check
+
+      - name: Build the monitor and a config-only payload
+        run: |
+          # No KERNEL/DEVTREE/RAMDISK/ROOTFS/WCNSS/LOGO: those carry
+          # Apple or Qualcomm binaries and stay on the builder's disk.
+          # This payload is payload/config plus build info only.
+          make -j"$(nproc)" mon payload
+
+      - name: Compile the kext objects (linking needs the kernel)
+        run: |
+          # The three kexts link against symbols taken from the
+          # decrypted kernelcache (tools/kimports.py), which CI does
+          # not have. Compiling every object still catches breakage.
+          # out/audio/gpu.o is left out: it embeds the Adreno a300
+          # microcode, which `make gpufw` downloads into fw/.
+          objs=$(make -s --eval 'ci-objs: ; @echo $(KEXT_OBJS) $(IO_OBJS) $(filter-out out/audio/gpu.o,$(AUDIO_OBJS))' ci-objs)
+          echo "compiling: $objs"
+          # shellcheck disable=SC2086
+          make -j"$(nproc)" $objs
+
+      - name: Boot image and payload tool tests
+        run: python3 -I tests/test_tools.py
+
+      - name: Collect the open artifacts
+        run: |
+          mkdir -p dist
+          cp out/shim.bin out/shim.elf out/shim.map \
+             out/payload.bin out/surniamon dist/
+          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          ls -la dist
+
+      - name: Upload to GitHub artifacts only
+        uses: actions/upload-artifact@v4
+        with:
+          name: surnia-shim-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  host-tests:
+    # `make test` is macOS-shaped (tests/host/test_h2isp.c links
+    # CoreFoundation/CoreMedia/CoreVideo), and surnia_keybag /
+    # surnia_hidd are armv7 iOS 6 Mach-Os linked with Apple's ld
+    # against the .tbd stubs in keybag/ and hid/. Pin the same
+    # runner and Xcode major as the proven xnu CI in
+    # icey9527/ios-redmi2-msm8916 (macos-15-intel, Xcode 16).
+    # jb/, gpu/ userland is not built here: gpu/toolchain/ios6-cc
+    # needs a zig unpacked in out/zig, which is not in the repo.
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode 16
+        run: |
+          XC=/Applications/Xcode_16.0.app
+          if [ ! -d "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)
+          fi
+          test -n "$XC" && test -d "$XC"
+          echo "using $XC"
+          sudo xcode-select -s "$XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          xcodebuild -version
+          case "$(xcodebuild -version | head -1)" in
+            "Xcode 16"*) ;;
+            *) echo "need Xcode 16.x"; exit 1 ;;
+          esac
+
+      - name: Host tests
+        run: make test
+
+      - name: Build the iOS 6 userland helpers
+        run: |
+          make keybag hidd
+          mkdir -p dist
+          cp out/surnia_keybag out/surnia_hidd dist/
+          (cd dist && shasum -a 256 * > SHA256SUMS && cat SHA256SUMS)
+          ls -la dist
+
+      - name: Upload to GitHub artifacts only
+        uses: actions/upload-artifact@v4
+        with:
+          name: surnia-userland-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
