@@ -24,6 +24,13 @@ set -eu
 IPSW=${1:?usage: build_rootfs.sh IPSW KEYS OUTDIR}
 KEYS=${2:?usage: build_rootfs.sh IPSW KEYS OUTDIR}
 OUT=${3:?usage: build_rootfs.sh IPSW KEYS OUTDIR}
+# IPSW is unzipped from inside $OUT below and KEYS is opened after
+# cd'ing around, so both must be absolute before anything moves:
+# a relative IPSW used to fail with unzip's "cannot find" in $OUT.
+case $IPSW in /*) ;; *) IPSW=$PWD/$IPSW ;; esac
+case $KEYS in /*) ;; *) KEYS=$PWD/$KEYS ;; esac
+[ -f "$IPSW" ] || { echo "no such IPSW: $IPSW" >&2; exit 1; }
+[ -f "$KEYS" ] || { echo "no such keys JSON: $KEYS" >&2; exit 1; }
 SIZE=${ROOTFS_SIZE:-530m}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$OUT"
