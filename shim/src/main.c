@@ -952,8 +952,13 @@ static void boot_xnu(void)
         buzz(3, 400);
         return;
     }
-    if (st.smp_cpu1 && smp_handoff_prepare(st.p.phys_base))
-        klog(CON_BAD, "smp: core 1 left the pen: iOS would wait for it\n");
+    if (st.smp_cpu1 && smp_handoff_prepare(st.p.phys_base)) {
+        /* The tree already has cpu1 enabled; without the mailbox hand-off
+         * AppleARMCPU would wait for a core that never comes. Do not jump. */
+        klog(CON_BAD, "smp: core 1 left the pen: not jumping\n");
+        buzz(3, 400);
+        return;
+    }
     uint32_t wdt = cfg.watchdog_s > APSS_WDT_MAX_S ? APSS_WDT_MAX_S : cfg.watchdog_s;
     xnu_record_write(XREC, &st, plog.cur->boot_count, wdt);
     if (wdt)

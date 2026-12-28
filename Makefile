@@ -63,7 +63,7 @@ $(OUT)/obj/%.o: $(SRC)/%.c $(wildcard $(INC)/*.h) Makefile | $(OUT)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Shared with the audio kext and the host tests.
-$(OUT)/obj/wcnsscore.o: kext/msmaudio/wcnsscore.c kext/msmaudio/wcnsscore.h | $(OUT)/obj
+$(OUT)/obj/wcnsscore.o: kext/msmaudio/wcnsscore.c kext/msmaudio/wcnsscore.h Makefile | $(OUT)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
 $(OUT)/obj/wcnss.o $(OUT)/obj/wcnsscore.o: CFLAGS += -Ikext/msmaudio -DWCN_NO_SMD
 $(OUT)/obj/wcnss.o $(OUT)/obj/modem.o: kext/msmaudio/wcnsscore.h
@@ -561,7 +561,7 @@ xnu-inputs:
 # The patch lists applied to the decrypted kernel. A rule of its own, so an edit
 # in patches/ reaches every image (2026-12-22: it did not, and two test images
 # meant to differ were the same).
-$(N94)/kernelcache.patched: patches/10B329-n94.kpatch tools/kpatch.py | $(N94)/kernelcache.macho
+$(N94)/kernelcache.patched: patches/10B329-n94.kpatch tools/kpatch.py $(N94)/kernelcache.macho
 	$(PYTHON) -I tools/kpatch.py patches/10B329-n94.kpatch $(N94)/kernelcache.macho -o $@
 xnu-patch: $(N94)/kernelcache.patched
 	$(PYTHON) -I tools/kpatch.py patches/10B329-n94-uncached.kpatch $(N94)/kernelcache.patched \

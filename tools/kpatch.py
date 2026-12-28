@@ -57,7 +57,11 @@ def apply(blob, patches):
     blob = bytearray(blob)
     segs = segments(blob)
     located = []
+    seen = set()
     for va, old, new, why, n in patches:
+        if va in seen:
+            raise ValueError(f"line {n}: {va:#x} is patched twice ({why})")
+        seen.add(va)
         off = va_to_off(segs, va)
         cur = struct.unpack_from("<I", blob, off)[0]
         if cur != old:
