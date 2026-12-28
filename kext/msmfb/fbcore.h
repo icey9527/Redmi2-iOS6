@@ -91,12 +91,15 @@ struct fb_geom {
 };
 
 /* 0, or -1 when no geometry fits: panel past FB_PANEL_MAX, or a crop
- * (unscaled) panel larger than a flip buffer can hold. */
+ * (unscaled) panel larger than a flip buffer can hold. On -1 *g is
+ * left as it was. */
 int fb_geom_init(struct fb_geom *g, uint32_t panel_w, uint32_t panel_h, int tall);
 
 /*
  * MDP5 scaler phase step for `src` pixels onto `dst`: src/dst in the
- * 26-bit fixed point of SCALE_PHASE_STEP_X/Y, 1.0 = 1 << 21.
+ * 26-bit fixed point of SCALE_PHASE_STEP_X/Y, 1.0 = 1 << 21. 0 when
+ * there is no step to write: src or dst is 0, or the ratio is 32 or
+ * more and does not fit the field.
  */
 #define FB_PHASE_SHIFT 21
 uint32_t fb_phase_step(uint32_t src, uint32_t dst);

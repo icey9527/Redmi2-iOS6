@@ -131,6 +131,17 @@ static void test_geom(void)
     CHECK_EQ(fb_geom_init(&g, 736, 1280, 1), -1);  /* past FB_PANEL_MAX_W */
     CHECK_EQ(fb_geom_init(&g, 720, 1296, 1), -1);  /* past FB_PANEL_MAX_H */
     CHECK_EQ(fb_geom_init(&g, 0, 960, 1), -1);
+    /* A refused geometry leaves the previous one alone: the crop
+     * fallback after a failed VIG0 check must not half-overwrite it. */
+    CHECK_EQ(fb_geom_init(&g, 540, 960, 1), 0);
+    CHECK_EQ(fb_geom_init(&g, 720, 1280, 0), -1);
+    CHECK_EQ(g.panel_w, 540);
+    CHECK_EQ(g.panel_h, 960);
+    CHECK_EQ(g.disp_w, 640);
+    CHECK_EQ(g.disp_h, 1136);
+    CHECK(g.scaled);
+    CHECK_EQ(fb_geom_init(&g, 736, 1280, 1), -1);
+    CHECK_EQ(g.panel_w, 540);
     /* The largest display fits a slot. */
     CHECK((uint64_t)FB_MAX_W * FB_MAX_H * 4u <= FB_FLIP_SLOT);
 }
@@ -175,6 +186,13 @@ static void test_geom_tall(void)
     CHECK(g.scaled);
     CHECK_EQ(fb_geom_init(&g, 540, 900, 1), 0);
     CHECK(!g.scaled);
+    /* 9:16 but too small to scale onto: 640/18 and 1136/32 are ratios
+     * past the 26-bit phase field's 32, so it is cropped instead. */
+    CHECK_EQ(fb_geom_init(&g, 18, 32, 1), 0);
+    CHECK(!g.scaled);
+    CHECK_EQ(g.disp_w, 20);
+    CHECK_EQ(g.disp_h, 32);
+    CHECK_EQ(g.shown_w, 18);
 
     /* Scaler steps, 1.0 = 1 << 21: 640/540 and 1136/960 down to surnia,
      * 640/720 and 1136/1280 up to the Redmi 2 (both under 1.0). */
@@ -184,6 +202,11 @@ static void test_geom_tall(void)
     CHECK_EQ(fb_phase_step(1136, 1280), 1861222u);  /* 0.88750 */
     CHECK_EQ(fb_phase_step(540, 540), 1u << 21);
     CHECK_EQ(fb_phase_step(1, 0), 0);
+    CHECK_EQ(fb_phase_step(0, 720), 0);
+    /* A ratio of 32 or more does not fit the 26-bit field. */
+    CHECK_EQ(fb_phase_step(640, 20), 0);
+    CHECK_EQ(fb_phase_step(1136, 35), 0);
+    CHECK(fb_phase_step(640, 21) != 0 && fb_phase_step(640, 21) < (1u << 26));
 
     /* The full frame is copied in one piece. */
     struct fb_surface sf = { 640, 1136, 2560, 4, FB_FMT_BGRA, 0, 2560u * 1136u };

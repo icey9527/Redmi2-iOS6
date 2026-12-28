@@ -71,20 +71,28 @@ int fb_geom_init(struct fb_geom *g, uint32_t panel_w, uint32_t panel_h, int tall
 {
     if (!panel_w || !panel_h || panel_w > FB_PANEL_MAX_W || panel_h > FB_PANEL_MAX_H)
         return -1;
-    g->panel_w = panel_w;
-    g->panel_h = panel_h;
+    /* Built aside and only stored on success: a refused geometry (the
+     * crop fallback on a 720 x 1280 panel, say) must not leave the
+     * previous one half-overwritten. */
+    struct fb_geom n;
+    n.panel_w = panel_w;
+    n.panel_h = panel_h;
     /* Scaled either way: surnia's panel is smaller than the frame, the
      * Redmi 2's (720 x 1280) larger, so its phase steps are under 1.0
      * (fb_phase_step(640, 720), fb_phase_step(1136, 1280)). The flip
-     * buffer holds the frame, not the panel, in both cases. */
+     * buffer holds the frame, not the panel, in both cases. A panel so
+     * small that a phase step would not fit its 26-bit field (a ratio
+     * of 32 or more) is not scaled; it falls through to crop. */
     if (tall && is_9_16(panel_w, panel_h) &&
-        FB_TALL_W <= FB_MAX_W && FB_TALL_H <= FB_MAX_H) {
-        g->disp_w = FB_TALL_W;
-        g->disp_h = FB_TALL_H;
-        g->crop_x = 0;
-        g->shown_w = FB_TALL_W;
-        g->stride = FB_TALL_W * 4u;
-        g->scaled = panel_w != FB_TALL_W || panel_h != FB_TALL_H;
+        FB_TALL_W <= FB_MAX_W && FB_TALL_H <= FB_MAX_H &&
+        fb_phase_step(FB_TALL_W, panel_w) && fb_phase_step(FB_TALL_H, panel_h)) {
+        n.disp_w = FB_TALL_W;
+        n.disp_h = FB_TALL_H;
+        n.crop_x = 0;
+        n.shown_w = FB_TALL_W;
+        n.stride = FB_TALL_W * 4u;
+        n.scaled = panel_w != FB_TALL_W || panel_h != FB_TALL_H;
+        *g = n;
         return 0;
     }
     /* Crop is 1:1, so its frame is panel-sized and must fit a flip
@@ -94,21 +102,25 @@ int fb_geom_init(struct fb_geom *g, uint32_t panel_w, uint32_t panel_h, int tall
     uint32_t w = (panel_h * 2u / 3u) & ~1u;
     if (w < panel_w || w > FB_MAX_W)
         w = panel_w;
-    g->disp_w = w;
-    g->disp_h = panel_h;
+    n.disp_w = w;
+    n.disp_h = panel_h;
     /* Rounded down to 16 pixels: the pipe's fetch address stays 64-byte aligned. */
-    g->crop_x = ((w - panel_w) / 2u) & ~15u;
-    g->shown_w = panel_w;
-    g->stride = w * 4u;
-    g->scaled = 0;
+    n.crop_x = ((w - panel_w) / 2u) & ~15u;
+    n.shown_w = panel_w;
+    n.stride = w * 4u;
+    n.scaled = 0;
+    *g = n;
     return 0;
 }
 
 uint32_t fb_phase_step(uint32_t src, uint32_t dst)
 {
-    if (!dst)
+    if (!src || !dst)
         return 0;
-    return (uint32_t)(((uint64_t)src << FB_PHASE_SHIFT) / dst);
+    uint64_t step = ((uint64_t)src << FB_PHASE_SHIFT) / dst;
+    /* The field is 26 bits: a ratio of 32 or more does not fit, and
+     * truncating it would scale by a wrong, smaller ratio. */
+    return step < (1u << 26) ? (uint32_t)step : 0;
 }
 
 uint32_t fb_unpack_for(uint32_t pixel_format)

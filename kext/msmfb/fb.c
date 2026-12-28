@@ -776,11 +776,16 @@ __attribute__((optimize("Os"))) static int hw_init(struct clcd *c)
     PE_parse_boot_argn("msmfb_tall", &tall, sizeof(tall));
     d->vig_noscale = tall == 2 && d->so.width <= FB_TALL_W && d->so.height <= FB_TALL_H;
     if (fb_geom_init(&d->g, d->so.width, d->so.height, tall)) {
-        IOLog("msmfb: panel %ux%u does not fit a flip buffer\n", d->so.width, d->so.height);
+        IOLog("msmfb: no geometry for panel %ux%u (tall %d)\n", d->so.width, d->so.height, tall);
         return -1;
     }
     if (d->g.scaled) {
         int rc = mdp_vig_check(&d->so, &d->vig);
+        /* The phase steps are computed for the panel size and
+         * mdp_vig_switch copies LK's OUT_SIZE onto VIG0: if the two
+         * differ, the frame would be scaled onto the wrong rectangle. */
+        if (!rc && (d->so.out_w != d->g.panel_w || d->so.out_h != d->g.panel_h))
+            rc = MDP_VIG_OUT;
         if (rc) {
             IOLog("msmfb: no VIG0 scaling (%d, layer %x, smp %x %x %x / %x %x %x)\n", rc, d->vig.layer0,
                   d->vig.alloc_w[0], d->vig.alloc_w[1], d->vig.alloc_w[2], d->vig.alloc_r[0], d->vig.alloc_r[1],
@@ -788,8 +793,10 @@ __attribute__((optimize("Os"))) static int hw_init(struct clcd *c)
             /* Crop where a 1:1 frame fits; on a larger panel there is no
              * unscaled geometry, so leave the console on screen rather
              * than scan a 640-wide frame out as 720 wide. */
-            if (fb_geom_init(&d->g, d->so.width, d->so.height, 0))
+            if (fb_geom_init(&d->g, d->so.width, d->so.height, 0)) {
+                IOLog("msmfb: and no crop geometry; the console stays\n");
                 return -1;
+            }
         } else {
             d->vig_pending = 1;
             IOLog("msmfb: tall: stage %u, smp %u (lk %u) %x %x %x\n", d->vig.stage, d->vig.blocks,

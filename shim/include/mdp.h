@@ -72,6 +72,7 @@ struct mdp_vig_plan {
 #define MDP_VIG_BUSY     (-2)   /* VIG0 is staged or holds SMP blocks already */
 #define MDP_VIG_NO_SMP   (-3)   /* LK's pipe holds no SMP blocks: client ids unconfirmed */
 #define MDP_VIG_NO_FREE  (-4)   /* no free SMP block */
+#define MDP_VIG_OUT      (-5)   /* LK's OUT_SIZE is not the panel size the steps are for */
 /* Portable: plans the move from the registers' current values. 0 or MDP_VIG_*. */
 int mdp_vig_plan(const struct mdp_scanout *so, uint32_t ctl0_layer0, const uint32_t alloc_w[MDP_SMP_REGS],
                  const uint32_t alloc_r[MDP_SMP_REGS], struct mdp_vig_plan *p);

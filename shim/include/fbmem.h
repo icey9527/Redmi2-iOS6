@@ -26,6 +26,13 @@
 #define FB_FLIP_COUNT   2u
 #define FB_ALIGN        0x00100000u
 
+/* The slot budget: one slot holds the largest frame the driver reports
+ * (640 x 1136, scaled or not -- never a 720 x 1280 panel-sized frame,
+ * which is 540672 bytes over a slot), and slots stay 1 MiB aligned so
+ * flip 1 and /vram land where fbmem_flip_base puts them. */
+_Static_assert(FB_FLIP_SLOT >= FB_MAX_W * FB_MAX_H * 4u, "flip slot holds the largest frame");
+_Static_assert((FB_FLIP_SLOT & (FB_ALIGN - 1u)) == 0, "flip slot is 1 MiB aligned");
+
 static inline uint32_t fbmem_align(uint32_t v)
 {
     return (v + FB_ALIGN - 1u) & ~(FB_ALIGN - 1u);
