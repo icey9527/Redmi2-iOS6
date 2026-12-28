@@ -22,12 +22,15 @@ no file host, no release asset.
 | Job | Runner | Builds | Artifact |
 |---|---|---|---|
 | `shim` | `ubuntu-24.04` | `make` + `make check` (shim, clang lint, `tests/check_shim.py`), `make mon payload` (config-only payload), all three kexts' objects, `tests/test_tools.py` | `surnia-shim-<sha>`: `shim.bin`, `shim.elf`, `shim.map`, `payload.bin`, `surniamon`, `SHA256SUMS` |
-| `host-tests` | `macos-15-intel`, Xcode 16 | `make test` (full host suite; `test_h2isp` needs CoreMedia), `make keybag hidd` (armv7 iOS 6 Mach-Os against the `.tbd` stubs) | `surnia-userland-<sha>`: `surnia_keybag`, `surnia_hidd`, `SHA256SUMS` |
+| `host-tests` | `macos-15`, Xcode 16 | `make test` (full host suite; `test_h2isp` needs CoreMedia), `make keybag hidd` (armv7 iOS 6 Mach-Os against the `.tbd` stubs) | `surnia-userland-<sha>`: `surnia_keybag`, `surnia_hidd`, `SHA256SUMS` |
 
-The runner/Xcode pin is the one already proven by the xnu CI in
+The Xcode 16 pin is the major already proven by the xnu CI in
 `icey9527/ios-redmi2-msm8916` (`debug/ios6`, run 52243901916:
 macos-15-intel + Xcode 16, artifacts `xnu-boot-kernel` /
-`xnu-kernel` / `xnu-buildtree`). The shim job deliberately does not
+`xnu-kernel` / `xnu-buildtree`). The host-tests job does not need
+that job's intel image — it runs host tests and cross-links armv7 —
+and `macos-15-intel` queued for over ten minutes without starting,
+so it uses the default `macos-15`. The shim job deliberately does not
 use Homebrew: that workflow's history is full of brew stalls, and
 Ubuntu's packaged `gcc-arm-none-eabi` + `clang` is all the shim needs.
 

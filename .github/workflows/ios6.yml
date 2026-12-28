@@ -105,12 +105,14 @@ jobs:
     # `make test` is macOS-shaped (tests/host/test_h2isp.c links
     # CoreFoundation/CoreMedia/CoreVideo), and surnia_keybag /
     # surnia_hidd are armv7 iOS 6 Mach-Os linked with Apple's ld
-    # against the .tbd stubs in keybag/ and hid/. Pin the same
-    # runner and Xcode major as the proven xnu CI in
-    # icey9527/ios-redmi2-msm8916 (macos-15-intel, Xcode 16).
+    # against the .tbd stubs in keybag/ and hid/. Xcode 16 is the
+    # major proven by the xnu CI in icey9527/ios-redmi2-msm8916;
+    # that job needs the intel image, this one does not (host tests
+    # and an armv7 cross-link), and macos-15-intel queued for over
+    # ten minutes without starting, so use the default macos-15.
     # jb/, gpu/ userland is not built here: gpu/toolchain/ios6-cc
     # needs a zig unpacked in out/zig, which is not in the repo.
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
