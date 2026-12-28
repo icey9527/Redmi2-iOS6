@@ -1,0 +1,99 @@
+name: ios6-macos
+
+# The macOS half of the Surnia-route CI; see ios6.yml for the rules
+# both halves follow (repository content only, read-only token,
+# GitHub artifacts only, local assembly in docs/CI-BOOT-PACKAGE.md).
+#
+# Separate from ios6.yml, and NOT cancelled by pushes: the macOS
+# pools queue for ten minutes and more (macos-15-intel and macos-15
+# alike; runs 52263807224 .. 52267274114 never got a runner), and a
+# shared cancel-in-progress workflow let every push kill the queued
+# job before it started. With cancel-in-progress off, a queued run
+# is replaced by a newer queued run, but the latest one always
+# eventually runs -- so this half lags behind the Ubuntu half under
+# frequent pushes instead of starving outright. The Ubuntu half
+# already runs the portable host tests, so what waits here is only
+# what genuinely needs the Mac:
+#
+#   - the full `make test`: test_convert and test_h2isp compile
+#     user/h2isp/convert.c, which is NEON code, and test_h2isp links
+#     CoreFoundation/CoreMedia/CoreVideo. That is also why the runner
+#     must be macos-15 (arm64): on macos-15-intel the suite cannot
+#     build at all (no arm_neon.h), whatever the queue does.
+#   - surnia_keybag / surnia_hidd: armv7 iOS 6 Mach-Os linked with
+#     Apple's ld against the .tbd stubs in keybag/ and hid/.
+#
+# Xcode 16 is the major proven by the xnu CI in
+# icey9527/ios-redmi2-msm8916 (debug/ios6, run 52243901916).
+# jb/, gpu/ userland is not built here: gpu/toolchain/ios6-cc needs
+# a zig unpacked in out/zig, which is not in the repo.
+
+on:
+  push:
+    branches: [debug/ios6]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios6-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  host-tests:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Refuse proprietary inputs
+        run: |
+          # Same guard as ios6.yml: fw/ and the firmware images must
+          # never be committed, let alone reach an artifact.
+          if [ -e fw ]; then
+            echo "::error::fw/ is present in the checkout; it must never be committed"
+            exit 1
+          fi
+          if git ls-files | grep -iE '(^|/)fw/|\.(img|ipsw|dmg|hfs)$|(^|/)kernelcache'; then
+            echo "::error::a firmware image is tracked in git; refusing to build"
+            exit 1
+          fi
+          echo "checkout carries no firmware inputs"
+
+      - name: Select Xcode 16
+        run: |
+          XC=/Applications/Xcode_16.0.app
+          if [ ! -d "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)
+          fi
+          test -n "$XC" && test -d "$XC"
+          echo "using $XC"
+          sudo xcode-select -s "$XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          xcodebuild -version
+          case "$(xcodebuild -version | head -1)" in
+            "Xcode 16"*) ;;
+            *) echo "need Xcode 16.x"; exit 1 ;;
+          esac
+
+      - name: Host tests (full suite, NEON and CoreMedia included)
+        run: make test
+
+      - name: Build the iOS 6 userland helpers
+        run: |
+          make keybag hidd
+          mkdir -p dist
+          cp out/surnia_keybag out/surnia_hidd dist/
+          (cd dist && shasum -a 256 * > SHA256SUMS && cat SHA256SUMS)
+          ls -la dist
+
+      - name: Upload to GitHub artifacts only
+        uses: actions/upload-artifact@v4
+        with:
+          name: surnia-userland-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

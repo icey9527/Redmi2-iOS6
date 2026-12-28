@@ -9,6 +9,16 @@ name: ios6
 # locally; see docs/CI-BOOT-PACKAGE.md. Nothing is uploaded anywhere
 # except GitHub's own artifact store, and the token is read-only:
 # this workflow cannot push, tag, release or comment.
+#
+# This is the fast, Ubuntu half. The macOS half (the full host suite
+# and the armv7 iOS 6 helpers) is .github/workflows/ios6-macos.yml, a
+# separate workflow on purpose: the macOS runner pools queue for ten
+# minutes and more, and when both halves shared one workflow with
+# cancel-in-progress, every push cancelled the still-queued macOS job
+# -- in the first five runs (52263807224 .. 52267274114) host-tests
+# never started once, so the run could never go green. Here a push
+# may cancel the previous Ubuntu run, which restarts in seconds; the
+# macOS workflow is not cancelled by pushes at all.
 
 on:
   push:
@@ -28,6 +38,11 @@ jobs:
     # arm-none-eabi work; Ubuntu's packaged toolchain is enough and
     # much faster to get than Homebrew's (see the xnu workflow in
     # icey9527/ios-redmi2-msm8916 for what brew stalls cost there).
+    # The portable host tests run here too (make test PORTABLE=1):
+    # everything except test_convert/test_h2isp, which need NEON (and
+    # CoreMedia) and stay on the arm64 Mac. HOSTCC=clang because the
+    # suite is written against clang -- gcc -Werror stops on the
+    # deliberate NULL %s in test_host.c.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -37,13 +52,14 @@ jobs:
 
       - name: Refuse proprietary inputs
         run: |
-          # fw/ and *.img are gitignored on purpose. If either ever
-          # reaches the checkout, stop before it can reach an artifact.
+          # fw/ and the firmware images are gitignored on purpose. If
+          # any of them ever reaches the checkout, stop before it can
+          # reach an artifact.
           if [ -e fw ]; then
             echo "::error::fw/ is present in the checkout; it must never be committed"
             exit 1
           fi
-          if git ls-files | grep -E '\.(img|ipsw|dmg)$|kernelcache'; then
+          if git ls-files | grep -iE '(^|/)fw/|\.(img|ipsw|dmg|hfs)$|(^|/)kernelcache'; then
             echo "::error::a firmware image is tracked in git; refusing to build"
             exit 1
           fi
@@ -53,7 +69,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            gcc-arm-none-eabi clang
+            gcc-arm-none-eabi clang libclang-rt-dev
           arm-none-eabi-gcc --version | head -1
           clang --version | head -1
           python3 --version
@@ -75,15 +91,18 @@ jobs:
           # The three kexts link against symbols taken from the
           # decrypted kernelcache (tools/kimports.py), which CI does
           # not have. Compiling every object still catches breakage.
-          # out/audio/gpu.o is left out: it embeds the Adreno a300
+          # WCN=1 WIFI=1 so the audio kext's Wi-Fi/Bluetooth objects
+          # (wcnsscore/wlancore/a80211/wpa/btcore) are compiled too;
+          # without them they were silently skipped. The one object
+          # left out is out/audio/gpu.o: it embeds the Adreno a300
           # microcode, which `make gpufw` downloads into fw/.
-          objs=$(make -s --eval 'ci-objs: ; @echo $(KEXT_OBJS) $(IO_OBJS) $(filter-out out/audio/gpu.o,$(AUDIO_OBJS))' ci-objs)
+          objs=$(make -s WCN=1 WIFI=1 --eval 'ci-objs: ; @echo $(KEXT_OBJS) $(IO_OBJS) $(filter-out out/audio/gpu.o,$(AUDIO_OBJS))' ci-objs)
           echo "compiling: $objs"
           # shellcheck disable=SC2086
-          make -j"$(nproc)" $objs
+          make -j"$(nproc)" WCN=1 WIFI=1 $objs
 
-      - name: Boot image and payload tool tests
-        run: python3 -I tests/test_tools.py
+      - name: Portable host tests and tool tests
+        run: make test PORTABLE=1 HOSTCC=clang
 
       - name: Collect the open artifacts
         run: |
@@ -97,59 +116,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: surnia-shim-${{ github.sha }}
-          path: dist/
-          if-no-files-found: error
-          retention-days: 7
-
-  host-tests:
-    # `make test` is macOS-shaped (tests/host/test_h2isp.c links
-    # CoreFoundation/CoreMedia/CoreVideo), and surnia_keybag /
-    # surnia_hidd are armv7 iOS 6 Mach-Os linked with Apple's ld
-    # against the .tbd stubs in keybag/ and hid/. Xcode 16 is the
-    # major proven by the xnu CI in icey9527/ios-redmi2-msm8916;
-    # that job needs the intel image, this one does not (host tests
-    # and an armv7 cross-link), and macos-15-intel queued for over
-    # ten minutes without starting, so use the default macos-15.
-    # jb/, gpu/ userland is not built here: gpu/toolchain/ios6-cc
-    # needs a zig unpacked in out/zig, which is not in the repo.
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Select Xcode 16
-        run: |
-          XC=/Applications/Xcode_16.0.app
-          if [ ! -d "$XC" ]; then
-            XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)
-          fi
-          test -n "$XC" && test -d "$XC"
-          echo "using $XC"
-          sudo xcode-select -s "$XC"
-          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
-          xcodebuild -version
-          case "$(xcodebuild -version | head -1)" in
-            "Xcode 16"*) ;;
-            *) echo "need Xcode 16.x"; exit 1 ;;
-          esac
-
-      - name: Host tests
-        run: make test
-
-      - name: Build the iOS 6 userland helpers
-        run: |
-          make keybag hidd
-          mkdir -p dist
-          cp out/surnia_keybag out/surnia_hidd dist/
-          (cd dist && shasum -a 256 * > SHA256SUMS && cat SHA256SUMS)
-          ls -la dist
-
-      - name: Upload to GitHub artifacts only
-        uses: actions/upload-artifact@v4
-        with:
-          name: surnia-userland-${{ github.sha }}
           path: dist/
           if-no-files-found: error
           retention-days: 7

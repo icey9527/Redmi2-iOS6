@@ -19,6 +19,7 @@ import kpatch  # noqa: E402
 import img3  # noqa: E402
 import adt  # noqa: E402
 import kimports  # noqa: E402
+import ksyms  # noqa: E402
 import kextinject  # noqa: E402
 import mkkext  # noqa: E402
 import mksdroot  # noqa: E402
@@ -374,6 +375,30 @@ class KernelToolTests(unittest.TestCase):
         self.assertEqual([n for n, _ in tags], ["TYPE", "DATA", "KBAG"])
         self.assertEqual(img3.kbags(tags)[0][2], bytes(range(16)))
         self.assertEqual(img3.padded["DATA"], (b"xyz\0", 3))
+
+    def test_ksyms_writes_sorted_text_symbols_only(self):
+        # __TEXT with __text (section 1) and __const (section 2), plus an
+        # LC_SYMTAB: external/local text, a const, a stab and an undefined
+        # symbol, deliberately unsorted. surniamon's ks_init wants sorted
+        # "ADDR T _name" lines and drops anything out of order.
+        syms = [("_bzero", 0x0F, 1, 0x80002000), ("_const_thing", 0x0F, 2, 0x80003000),
+                ("_local_fn", 0x0E, 1, 0x80001000), ("_stab", 0xE0, 1, 0x80004000),
+                ("_undef", 0x01, 0, 0)]
+        strtab = b"\0" + b"".join(n.encode() + b"\0" for n, *_ in syms)
+        nlist, sx = b"", 1
+        for name, ntype, nsect, value in syms:
+            nlist += struct.pack("<IBBHI", sx, ntype, nsect, 0, value)
+            sx += len(name) + 1
+        sect = lambda s, seg, addr: struct.pack("<16s16s9I", s, seg, addr, 0x100, 0, 0, 0, 0, 0, 0, 0)
+        seg = struct.pack("<II16s8I", 1, 56 + 2 * 68, b"__TEXT", 0x80000000, 0x10000, 0, 0x10000, 5, 5, 2, 0) \
+            + sect(b"__text", b"__TEXT", 0x80001000) + sect(b"__const", b"__TEXT", 0x80003000)
+        sym_off = 28 + len(seg) + 24
+        cmds = seg + struct.pack("<6I", 2, 24, sym_off, len(syms), sym_off + len(nlist), len(strtab))
+        hdr = struct.pack("<7I", 0xFEEDFACE, 12, 9, 2, 2, len(cmds), 0)
+        self.assertEqual(ksyms.text_symbols(hdr + cmds + nlist + strtab),
+                         [(0x80001000, False, "_local_fn"), (0x80002000, True, "_bzero")])
+        with self.assertRaises(SystemExit):
+            ksyms.text_symbols(b"\0" * 64)
 
     def test_adt_parse_and_placeholder(self):
         def prop(name, value, placeholder=False):

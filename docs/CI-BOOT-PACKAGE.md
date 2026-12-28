@@ -10,39 +10,59 @@ The rule the whole flow follows: **CI builds what the repository
 contains; the final image is assembled locally from your own inputs;
 the phone runs it from RAM with `fastboot boot`. Nothing is flashed.**
 
-## What CI does (`.github/workflows/ios6.yml`)
+## What CI does (`.github/workflows/ios6.yml` + `ios6-macos.yml`)
 
 Triggers: every push to `debug/ios6`, plus manual `workflow_dispatch`.
-The workflow token is `permissions: contents: read` and checkout does
-not persist credentials, so CI cannot push, tag, release or comment.
-Artifacts go only to GitHub's own artifact store
+Both workflows' tokens are `permissions: contents: read` and checkout
+does not persist credentials, so CI cannot push, tag, release or
+comment. Artifacts go only to GitHub's own artifact store
 (`actions/upload-artifact`, 7-day retention) — no third-party upload,
 no file host, no release asset.
 
-| Job | Runner | Builds | Artifact |
-|---|---|---|---|
-| `shim` | `ubuntu-24.04` | `make` + `make check` (shim, clang lint, `tests/check_shim.py`), `make mon payload` (config-only payload), all three kexts' objects, `tests/test_tools.py` | `surnia-shim-<sha>`: `shim.bin`, `shim.elf`, `shim.map`, `payload.bin`, `surniamon`, `SHA256SUMS` |
-| `host-tests` | `macos-15`, Xcode 16 | `make test` (full host suite; `test_h2isp` needs CoreMedia), `make keybag hidd` (armv7 iOS 6 Mach-Os against the `.tbd` stubs) | `surnia-userland-<sha>`: `surnia_keybag`, `surnia_hidd`, `SHA256SUMS` |
+Two workflows, because the two halves have opposite queue behaviour:
 
-The Xcode 16 pin is the major already proven by the xnu CI in
-`icey9527/ios-redmi2-msm8916` (`debug/ios6`, run 52243901916:
-macos-15-intel + Xcode 16, artifacts `xnu-boot-kernel` /
-`xnu-kernel` / `xnu-buildtree`). The host-tests job does not need
-that job's intel image — it runs host tests and cross-links armv7 —
-and `macos-15-intel` queued for over ten minutes without starting,
-so it uses the default `macos-15`. The shim job deliberately does not
-use Homebrew: that workflow's history is full of brew stalls, and
-Ubuntu's packaged `gcc-arm-none-eabi` + `clang` is all the shim needs.
+| Workflow / job | Runner | Builds | Artifact |
+|---|---|---|---|
+| `ios6` / `shim` | `ubuntu-24.04` | `make` + `make check` (shim, clang lint, `tests/check_shim.py`), `make mon payload` (config-only payload), all three kexts' objects (Wi-Fi/Bluetooth included, `WCN=1 WIFI=1`), `make test PORTABLE=1 HOSTCC=clang` (the portable host suite + `tests/test_tools.py`) | `surnia-shim-<sha>`: `shim.bin`, `shim.elf`, `shim.map`, `payload.bin`, `surniamon`, `SHA256SUMS` |
+| `ios6-macos` / `host-tests` | `macos-15` (arm64), Xcode 16 | `make test` (the full host suite), `make keybag hidd` (armv7 iOS 6 Mach-Os against the `.tbd` stubs) | `surnia-userland-<sha>`: `surnia_keybag`, `surnia_hidd`, `SHA256SUMS` |
+
+Why split: the macOS runner pools queue for ten minutes and more —
+`macos-15-intel` and `macos-15` alike. When both jobs shared one
+workflow with `cancel-in-progress: true`, every push cancelled the
+still-queued macOS job: in the first five runs
+(52263807224 … 52267274114) `host-tests` never started once, so no
+run could ever go green. Now the Ubuntu workflow may cancel its own
+previous run (it restarts in seconds and carries the portable host
+tests, so most signal is fast), while the macOS workflow has
+`cancel-in-progress: false`: a queued run is replaced by a newer
+queued run, but the latest one always eventually runs. Expect the
+macOS half to lag under frequent pushes; that is the queue, not a
+failure. A cancelled or still-queued `ios6-macos` run says nothing
+about the code — only a completed one does.
+
+Why the Mac must be arm64: `test_convert` and `test_h2isp` compile
+`user/h2isp/convert.c`, which is NEON code, and `test_h2isp` links
+CoreFoundation/CoreMedia/CoreVideo. On `macos-15-intel` the full
+suite cannot build at all (no `arm_neon.h`), whatever the queue
+does — the intel image that the xnu CI in
+`icey9527/ios-redmi2-msm8916` uses (`debug/ios6`, run 52243901916:
+macos-15-intel + Xcode 16) is not an option here. Xcode 16 is the
+major that workflow proves. The shim job deliberately does not use
+Homebrew: that workflow's history is full of brew stalls, and
+Ubuntu's packaged `gcc-arm-none-eabi` + `clang` is all it needs.
+`HOSTCC=clang` for the portable suite because it is written against
+clang (gcc `-Werror` stops on the deliberate NULL `%s` in
+`test_host.c`).
 
 What CI pointedly does **not** build, and why:
 
 - **The patched kernelcache / `make kext`.** Linking the kexts
   resolves imports from the decrypted kernel (`tools/kimports.py`).
   The IPSW, its keys and everything under `fw/` are gitignored and
-  stay local. The `shim` job refuses to run if `fw/` or a tracked
-  `*.img` / `*.ipsw` / `*.dmg` / `kernelcache*` ever appears in the
-  checkout, so a stray commit fails loudly instead of being
-  redistributed as an artifact.
+  stay local. Both jobs refuse to run if `fw/` or a tracked
+  `*.img` / `*.ipsw` / `*.dmg` / `*.hfs` / `kernelcache*` ever
+  appears in the checkout, so a stray commit fails loudly instead of
+  being redistributed as an artifact.
 - **`out/audio/gpu.o`.** It embeds the Adreno a300 microcode that
   `make gpufw` downloads into `fw/`. Every other kext object is
   compiled, so breakage is still caught.
@@ -56,26 +76,30 @@ What CI pointedly does **not** build, and why:
   unpacked in `out/zig/` for its Darwin headers; that is a local
   toolchain, not repository content.
 
-A green CI run therefore means: the shim, monitor, kext sources,
-host tests and iOS 6 helpers all build and pass. It does **not** mean
-a bootable image exists — that is assembled next, locally.
+Both workflows green on a commit therefore means: the shim, monitor,
+kext sources, the full host suite and the iOS 6 helpers all build
+and pass. It does **not** mean a bootable image exists — that is
+assembled next, locally.
 
 ## Before anything touches the phone: back up userdata
 
-`fastboot boot` itself writes nothing to flash. The danger is
-everything around it, so treat the backup as step zero, not as a
-precaution for later:
+`fastboot boot` itself writes nothing to flash, but it needs an
+**unlocked bootloader** — a locked one refuses it
+(docs/MILESTONE-1.md). The danger is everything around it, so treat
+the backup as step zero, not as a precaution for later:
 
 - **Unlocking a bootloader wipes userdata** on these devices. If the
   phone is not already unlocked, assume everything on it is gone the
   moment you unlock, and back up first.
 - A root filesystem experiment that ever targets `userdata` (instead
   of the microSD card or RAM) destroys the Android data on it. The
-  surnia route roots from the card (`tools/mksdroot.py`) or from RAM
+  surnia route roots from the card (`tools/sdroot.sh`) or from RAM
   (`ROOTFS=` appended to the boot image) precisely to avoid this;
   keep it that way unless you have a verified backup and mean it.
 - One mistyped `fastboot flash` target can overwrite `boot`,
   `recovery` or worse. The backup is what makes that recoverable.
+- Writing the card image with `dd` overwrites the whole disk it is
+  pointed at. The disk number is checked twice, every time (below).
 
 Minimum backup, copied **off the phone** and hash-checked:
 
@@ -93,69 +117,112 @@ phone.
 
 ## Assembling the package locally
 
-Inputs you supply, none of which are committed or uploaded: the
-iOS 6.1.3 IPSW and its keys JSON, and the phone's stock `boot.img`.
-Everything derived from them lands in `fw/` or `out/`, both
-gitignored. Do not distribute the assembled image: it contains Apple
-kernel/rootfs material and the phone's device trees.
+On a Mac (the root filesystem steps are macOS-only) with
+`arm-none-eabi-gcc` (Homebrew), clang/Xcode, Python 3, `xz` (the RAM
+root is LZMA-packed) and `fastboot`. Inputs you supply, none of
+which are committed or uploaded: the iOS 6.1.3 IPSW and its keys
+JSON, and the phone's stock `boot.img`. Everything derived from them
+lands in `fw/` or `out/`, both gitignored. Do not distribute the
+assembled image: it contains Apple kernel/rootfs material and the
+phone's device trees.
 
 ```sh
 make test && make check                 # same gates as CI, locally
 make xnu-inputs IPSW=path/to.ipsw KEYS=path/to/keys.json
                                         # fw/n94/: kernelcache.macho,
-                                        # DeviceTree.n94ap.bin, ramdisk,
-                                        # kernelcache.patched/.uncached
+                                        # DeviceTree.n94ap.bin, ramdisk.hfs,
+                                        # kernelcache.patched/.uncached,
+                                        # kernel.syms (tools/ksyms.py;
+                                        # surniamon names kernel frames
+                                        # from it, via the rootfs)
 make kext                               # fw/n94/kernelcache.display
                                         # (patched kernel + msmfb/msmaudio/msmio)
-make mon keybag hidd                    # userland helpers for the rootfs
+make mon keybag hidd                    # userland helpers for the rootfs;
+                                        # build_rootfs.sh step 8 installs
+                                        # them (and kernel.syms), so they
+                                        # must exist before it runs
 ```
 
-Root filesystem, one of the two RAM/card routes:
+Root filesystem, one of the two RAM/card routes. The two routes use
+**different payload configs** — the default `payload/config` has no
+`rd=` boot-arg and roots from neither, so passing `ROOTFS=` (or a
+card) with the default config leaves the kernel waiting for a root
+device:
 
 - **RAM root:** `tools/build_rootfs.sh IPSW KEYS fw/rootfs` makes
-  `fw/rootfs/root.hfs`; pass it as `ROOTFS=` below and it is appended
-  past what LK reads, found by the shim in the 256 MiB download
-  buffer.
-- **Card root:** `python3 -I tools/mksdroot.py fw/rootfs/root.hfs -o
-  out/sdroot.img`, written to a microSD card (check the disk number
-  twice; it overwrites the whole card), then kept current with
-  `tools/sd_update.sh` / `tools/card_update.sh`. The card, not
-  `userdata`, holds iOS state.
+  `fw/rootfs/root.hfs` (its fstab roots from `/dev/md0`). Pass it as
+  `ROOTFS=` with `CONFIG=payload/config-root` (`rd=md0`); it is
+  LZMA-packed and appended past what LK reads, found by the shim in
+  the 256 MiB download buffer. `make bootimg` re-installs
+  surniamon/keybag/hidd into the image first if they changed
+  (the `rootfs-mon.stamp` rule), which needs `fw/n94/kernel.syms`
+  from `make xnu-inputs` above.
+- **Card root:** `tools/sdroot.sh fw/rootfs/root.hfs out/sdroot.img`
+  — not `mksdroot.py` on `root.hfs` directly: sdroot.sh copies the
+  volume and changes the copy's fstab from `/dev/md0` to
+  `/dev/disk0s1` first, then makes the MBR image. Write it to the
+  microSD card (this overwrites the whole card; identify it by size
+  and name in `diskutil list`, unmount it, and check the number
+  again before `dd`):
 
-Pack and verify the image before it goes near the phone:
+  ```sh
+  diskutil list                       # find the card, e.g. /dev/disk5
+  diskutil unmountDisk /dev/diskN
+  sudo dd if=out/sdroot.img of=/dev/rdiskN bs=4m
+  sudo python3 -I tools/sd_grow.py    # optional: grow the partition
+                                      # to fill the card, keeping contents
+  ```
+
+  Then build the boot image **without** `ROOTFS=`, with
+  `CONFIG=payload/config-sd` (`msmsd=2`, no `rd=`: the eMMC is not
+  touched and IOFindBSDRoot waits for the card's Apple_HFS
+  partition). Afterwards the card is kept current with
+  `tools/sd_update.sh` / `tools/card_update.sh` instead of being
+  rewritten. The card, not `userdata`, holds iOS state.
+
+Pack and verify the image before it goes near the phone — RAM root
+shown; for a card root drop `ROOTFS=` and use
+`CONFIG=payload/config-sd`:
 
 ```sh
 make bootimg STOCK=path/to/stock-boot.img \
              KERNEL=fw/n94/kernelcache.display \
              DEVTREE=fw/n94/DeviceTree.n94ap.bin \
-             ROOTFS=fw/rootfs/root.hfs        # or omit for a card root
+             ROOTFS=fw/rootfs/root.hfs \
+             CONFIG=payload/config-root
 python3 -I tools/surnia_bootimg.py info out/surnia-shim-boot.img
 shasum -a 256 out/surnia-shim-boot.img        # record it with the test notes
 ```
 
-`info` must show the surnia shim as kernel, a payload in the ramdisk
-(or kernel) slot, and the stock image's device trees. If it reports
-no device tree, LK will refuse the image — stop and fix the `STOCK=`
-input rather than trying it on hardware. Keep the image, its hash,
-the git commit and the `payload/config` used together; a boot result
-without those four is not reproducible.
+`pack` itself refuses a stock image with no QCDT table and no
+appended DTBs, and an image too big for fastboot's 256 MiB download
+buffer. `info` must show the surnia shim as kernel, a payload in the
+ramdisk (or kernel) slot, and the stock image's device trees. If it
+reports no device tree, LK will refuse the image — stop and fix the
+`STOCK=` input rather than trying it on hardware. Keep the image,
+its hash, the git commit and the `CONFIG=` used together; a boot
+result without those four is not reproducible.
 
 ## Booting: RAM first, always
 
 ```sh
 fastboot devices                              # exactly the phone you mean
+fastboot getvar product                       # the model you mean
+fastboot getvar unlocked                      # yes: a locked LK refuses boot
 fastboot boot out/surnia-shim-boot.img        # RAM only; nothing is written
 ```
 
 - `fastboot boot`, never `fastboot flash boot`, for every test
   image. The stock Android in flash stays untouched, so a hang, a
   panic or a black screen is recovered by rebooting, not by
-  reflashing.
-- Watch the shim's countdown (`xnu_wait` in `payload/config`): any
-  key cancels the jump into XNU and leaves you in the shim, which
-  also shows the previous boot's persistent log. That log, the
-  screen console and the vibrator codes are the diagnostics — there
-  is no UART.
+  reflashing. Charge the phone first: a flat battery mid-test looks
+  exactly like a hang.
+- Watch the shim's countdown (`xnu_wait` in the config you packed;
+  `config-sd` sets it to 0, so hold a key as the loader starts to
+  stop it there): cancelling leaves you in the shim, which also
+  shows the previous boot's persistent log. That log, the screen
+  console and the vibrator codes are the diagnostics — there is no
+  UART.
 - If the kernel hangs, hold Power alone ~9 s for the PMIC warm reset
   the shim programs; RAM is kept and the next shim boot shows what
   the kernel left behind. Leave `watchdog=0` (see `payload/config`:
@@ -167,24 +234,28 @@ fastboot boot out/surnia-shim-boot.img        # RAM only; nothing is written
 
 ## Rollback
 
-Because nothing was flashed, rollback is normally just: reboot, and
-Android starts from the untouched `boot` partition. Verify that
-once, deliberately, after the first successful RAM boot.
+Because nothing was flashed, rollback is: get back to fastboot and
+start Android from there. Note the shim arms a fastboot restart
+cookie in IMEM as soon as it starts, so a reboot out of a test image
+usually lands in **fastboot, not Android** — that is expected, not a
+brick. From fastboot, `fastboot reboot` (or Start in the bootloader
+menu) boots the untouched stock `boot` partition. Verify that once,
+deliberately, after the first successful RAM boot.
 
 If something was written despite the above, or Android no longer
 starts:
 
 1. Get to fastboot (Power + Volume Down on these MSM8916 phones;
    confirm the key combination for your exact model first).
-2. RAM-boot a known-good image first if you have one
-   (`fastboot boot stock-boot.img`) to prove the hardware and the
-   stock kernel still work before writing anything.
-3. Only then restore the partition you changed, from your own
-   backup, e.g. `fastboot flash boot stock-boot.img`, and reboot.
-   Never flash a `boot.img` from a different model or firmware
-   build, and never flash `userdata` to "fix" a boot problem — that
-   erases the data the backup was meant to protect; restoring
-   userdata is a recovery-restore operation, not a fastboot one.
+2. Try `fastboot reboot` first: if Android starts, nothing was
+   damaged and there is nothing to restore.
+3. Only if that fails, restore the partition you changed, from your
+   own backup, e.g. `fastboot flash boot stock-boot.img`, and
+   reboot. Never flash a `boot.img` from a different model or
+   firmware build, and never flash `userdata` to "fix" a boot
+   problem — that erases the data the backup was meant to protect;
+   restoring userdata is a recovery-restore operation, not a
+   fastboot one.
 4. If fastboot itself is unreachable, stop: that is EDL/test-point
    territory, outside this flow, and guessing there can turn a
    recoverable phone into a brick.
@@ -192,8 +263,19 @@ starts:
 ## Checklist
 
 - [ ] Userdata and stock `boot.img` backed up off-device, hashes recorded
-- [ ] CI green on the commit being tested (`debug/ios6`)
-- [ ] Image assembled locally; `surnia_bootimg.py info` sane; hash recorded
+- [ ] Bootloader already unlocked (or backup taken knowing unlock wipes)
+- [ ] CI: `ios6` green on the commit being tested; `ios6-macos`
+      completed green too, or its lag is understood (queue, not code)
+- [ ] Route and config match: RAM root = `ROOTFS=` +
+      `payload/config-root`; card root = `tools/sdroot.sh` image +
+      `payload/config-sd`, no `ROOTFS=`
+- [ ] Card route only: card identified in `diskutil list` by size/name,
+      disk number checked twice before `dd`
+- [ ] Image assembled locally; `surnia_bootimg.py info` sane; hash,
+      commit and `CONFIG=` recorded together
+- [ ] Phone charged; `fastboot devices` shows exactly the phone meant,
+      `getvar product` / `getvar unlocked` as expected
 - [ ] `fastboot boot` only — no `flash` in the test loop
-- [ ] Reboot returns to stock Android (rollback verified)
+- [ ] Rollback verified: reboot lands in fastboot (shim cookie),
+      `fastboot reboot` returns to stock Android
 - [ ] Assembled image and `fw/` inputs kept local, never uploaded

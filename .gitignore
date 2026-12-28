@@ -1,6 +1,14 @@
 out/
+fw/
+# Firmware inputs and everything derived from them stay local: the IPSW,
+# its decrypted images, the root filesystem, the kernelcache. The CI
+# guard (.github/workflows/ios6*.yml) refuses a checkout carrying any
+# of these tracked; keep them from being added in the first place.
 *.img
 !tests/**/*.img
-fw/
+*.ipsw
+*.dmg
+*.hfs
+kernelcache*
 __pycache__/
 .DS_Store
