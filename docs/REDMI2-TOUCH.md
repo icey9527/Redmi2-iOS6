@@ -66,20 +66,30 @@ by chip id instead of assuming.
     coordinate range, xy-switch and T100 TCHAUX aux offsets
     extracted.
   - Exactly one vendor must answer: `-1` none, `-2` both
-    (including Atmel at both addresses). No whitelisting of
+    (including Atmel at both addresses), `-3` a candidate ACKed
+    but a transfer or its configuration failed (retry; never
+    dispatch on a guess, and an Atmel with a zero/unreadable
+    range is identified but not ready). A blank FT identity
+    (chip id 0) is not identification. No whitelisting of
     vendor/family bytes — raw ids are recorded in
     `struct ts_identity` for the log.
 - `ts_ft_contacts()` / `ts_mxt_message()` — report parsing into
   the same `struct ts_contact` list `tscore.c` produces, so
   `tsuser.h` and `hid/` need no change. FT: all slots scanned
   (10 generic / 5 M06; UP trails the active count, count 0 means
-  no fingers, all-zero and duplicate-id slots are skipped —
-  unused-slot marking still to verify on hardware), contacts
-  outside the panel dropped (capacitive-button strip). Atmel:
-  T5 messages applied to a caller-kept slot set, drained while
-  IRQ/CHG is low; T9 DETECT alone decides down (DETECT|RELEASE
-  is a merged re-press), T100 hover/large-touch are not touches
-  and unknown types are ignored, aux amplitude/area fill z/w.
+  no fingers, at most TD_STATUS distinct active ids are believed
+  so stale CONTACTs cannot phantom, all-zero and duplicate-id
+  slots are skipped — unused-slot marking still to verify on
+  hardware), contacts outside the panel dropped
+  (capacitive-button strip; the strip record consumes its id).
+  Atmel: T5 messages applied to a caller-kept slot set, drained
+  while IRQ/CHG is low and emitted after every message (a press
+  and release in one drain are a tap); a read shorter than the
+  declared T5 payload is malformed and changes nothing; T9
+  DETECT alone decides down (DETECT|RELEASE on a live slot is a
+  merged re-press, returned as a restart), T100
+  hover/large-touch are not touches, passive stylus keeps its
+  type, unknown types are ignored, aux amplitude/area fill z/w.
   Note `hidcore`'s grip filter (z <= 60 at a side edge) is tuned
   to surnia's Synaptics z scale and must be re-checked against
   FT weight / Atmel amplitude at integration time.
@@ -99,8 +109,9 @@ by chip id instead of assuming.
    (vendor, addr, FT name/chip/vendor/fw or Atmel family/variant/
    version/build/objects/xy-switch/TCHAUX, slots, max_x/max_y)
    and publish it as registry properties next to the existing
-   `touch-*` ones. Read the full 63-byte generic FT report (or
-   26-byte M06 frame), not the old 33-byte five-slot report.
+   `touch-*` ones. Read `ts_ft_report_len(id.ft_fw)` bytes (63
+   for the FT6436 generic report, 33 for M09/M12, 26-byte M06
+   frame from cmd `0xf9`), not a fixed 33-byte five-slot report.
 3. Dispatch the report loop on `identity.vendor`; keep buttons
    (power/volume) as they are — note Redmi 2 volume-up GPIO
    differs from surnia's 107 and must be confirmed from its DT.

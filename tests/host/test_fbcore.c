@@ -82,6 +82,9 @@ static void test_parse(void)
     CHECK_EQ(fb_base_layer(&s), 0);
     CHECK_EQ(fb_extra_layers(&s, 0), 0);
     CHECK_EQ(fb_bg_pixel(&s), 0x112233);
+    /* Same colour in an ARGB frame's byte order (A,R,G,B stored). */
+    CHECK_EQ(fb_bg_pixel_fmt(&s, FB_FMT_ARGB), 0x33221100u);
+    CHECK_EQ(fb_bg_pixel_fmt(&s, FB_FMT_BGRA), 0x112233);
     CHECK_EQ(fb_parse_swap(r, sizeof(r) - 1, &s), -1);
     CHECK_EQ(fb_parse_swap(NULL, sizeof(r), &s), -1);
 

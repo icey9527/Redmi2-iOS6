@@ -33,6 +33,7 @@ struct fake {
     uint8_t mxt_orient;     /* T9 orient byte (+9) */
     uint8_t mxt_cfg;        /* T100 CFG1 byte (+1) */
     uint8_t mxt_tchaux;     /* T100 TCHAUX byte (+3) */
+    int mxt_fail_cfg;       /* touch-object config reads fail */
 };
 
 static int fake_i2c(void *ctx, uint8_t addr, const uint8_t *w, unsigned wlen,
@@ -64,6 +65,8 @@ static int fake_i2c(void *ctx, uint8_t addr, const uint8_t *w, unsigned wlen,
         }
         /* Touch object at 0x120 in the blocks built below. */
         unsigned off = reg - 0x120;
+        if (f->mxt_fail_cfg)
+            return -1;
         if (rlen == 4 && off == 18) {          /* T9 range */
             memcpy(r, f->mxt_range, 4);
             return 0;
@@ -132,13 +135,23 @@ static void build_mxt_t100(struct fake *f)
     b[n] = crc; b[n + 1] = crc >> 8; b[n + 2] = crc >> 16;
 }
 
+/* Recompute the info-block CRC after mutating an object byte, so
+ * a rejection below is the validation under test, not the CRC. */
+static void recrc(struct fake *f)
+{
+    uint8_t *b = f->mxt_info;
+    unsigned n = 7 + 6 * b[6];
+    uint32_t crc = ts_mxt_crc24(b, n);
+    b[n] = crc; b[n + 1] = crc >> 8; b[n + 2] = crc >> 16;
+}
+
 static void test_probe_focaltech_generic(void)
 {
     /* FT6436: chip id 0x36 at 0xa3, vendor id at 0xa8. Vendor
      * 0x11 and 0x59 are EDT M09/Evervision model values; on this
      * chip they must not select those families (or swap axes). */
     struct fake f = { .have_ft = 1, .ft_chip = 0x36, .ft_vendor = 0x11 };
-    memcpy(f.ft_name, "\x00\x00FT6436", 8);
+    memcpy(f.ft_name, "\x00\x00" "FT6436", 8);
     f.ft_fw[0] = 0x12; f.ft_fw[1] = 0x34;
     struct ts_identity id;
     EQ(ts_probe(fake_i2c, &f, &ts_board_redmi2, &id), 0);
@@ -151,6 +164,10 @@ static void test_probe_focaltech_generic(void)
     EQ(id.slots, 10);
     EQ(id.max_x, 719);
     EQ(id.max_y, 1279);
+    EQ(memcmp(id.ft_name, "..FT6436", 8), 0);
+    EQ(ts_ft_report_len(TS_FT_GENERIC), 63);
+    EQ(ts_ft_report_len(TS_FT_M09), 33);
+    EQ(ts_ft_report_len(TS_FT_M06), 26);
     f.ft_vendor = 0x59;
     EQ(ts_probe(fake_i2c, &f, &ts_board_redmi2, &id), 0);
     EQ(id.ft_fw, TS_FT_GENERIC);
@@ -222,9 +239,45 @@ static void test_probe_none_and_both(void)
     struct ts_identity id;
     EQ(ts_probe(fake_i2c, &f, &ts_board_redmi2, &id), -1);
     f.have_ft = 1;
+    f.ft_chip = 0x36;
     f.have_mxt = 1;
     build_mxt(&f, 0xa2, 0x07);
     EQ(ts_probe(fake_i2c, &f, &ts_board_redmi2, &id), -2);
+    /* A blank FT responder (chip id 0) is not identification: alone
+     * it is "none", and next to a real Atmel it is not "both". */
+    struct fake blank = { .have_ft = 1 };
+    EQ(ts_probe(fake_i2c, &blank, &ts_board_redmi2, &id), -1);
+    blank.have_mxt = 1;
+    build_mxt(&blank, 0xa2, 0x07);
+    EQ(ts_probe(fake_i2c, &blank, &ts_board_redmi2, &id), 0);
+    EQ(id.vendor, TS_VENDOR_ATMEL_MXT);
+    /* Identified but unconfigured/unreadable Atmel: -3, not ready
+     * and not "none". */
+    struct fake unconf = { .have_mxt = 1 };
+    build_mxt(&unconf, 0xa2, 0x07);
+    memset(unconf.mxt_range, 0, sizeof(unconf.mxt_range));
+    EQ(ts_probe(fake_i2c, &unconf, &ts_board_redmi2, &id), -3);
+    struct fake cfgfail = { .have_mxt = 1, .mxt_fail_cfg = 1 };
+    build_mxt(&cfgfail, 0xa2, 0x07);
+    EQ(ts_probe(fake_i2c, &cfgfail, &ts_board_redmi2, &id), -3);
+    /* CRC-valid but impossible object tables are rejected: T100
+     * too small for its yrange, T5 with two instances, T5 payload
+     * shorter than a T9 message. */
+    struct fake small = { .have_mxt = 1 };
+    build_mxt_t100(&small);
+    small.mxt_info[7 + 12 + 3] = 22;   /* T100 size 23 < 26 */
+    recrc(&small);
+    EQ(ts_probe(fake_i2c, &small, &ts_board_redmi2, &id), -1);
+    struct fake t5x2 = { .have_mxt = 1 };
+    build_mxt(&t5x2, 0xa2, 0x07);
+    t5x2.mxt_info[7 + 4] = 1;          /* T5 instances 2 */
+    recrc(&t5x2);
+    EQ(ts_probe(fake_i2c, &t5x2, &ts_board_redmi2, &id), -1);
+    struct fake t5short = { .have_mxt = 1 };
+    build_mxt(&t5short, 0xa2, 0x07);
+    t5short.mxt_info[7 + 3] = 6;       /* T5 size 7, payload 6 < 7 */
+    recrc(&t5short);
+    EQ(ts_probe(fake_i2c, &t5short, &ts_board_redmi2, &id), -1);
     /* FT ACKs but report count is impossible: not trusted. */
     struct fake g = { .have_ft = 1, .ft_chip = 0x36, .ft_vendor = 0x64 };
     g.ft_report[2] = 11;
@@ -272,9 +325,22 @@ static void test_ft_contacts(void)
     EQ(ts_ft_contacts(TS_FT_GENERIC, buf, sizeof(buf), 719, 1279, c, TS_MAX_CONTACTS), 0);
     EQ(ts_ft_contacts(TS_FT_UNKNOWN, buf, sizeof(buf), 719, 1279, c, TS_MAX_CONTACTS), -1);
     /* Evervision swaps axes. */
-    buf[2] = 1;
+    buf[2] = 2;
     EQ(ts_ft_contacts(TS_FT_EV, buf, sizeof(buf), 719, 1279, c, TS_MAX_CONTACTS), 2);
     EQ(c[0].x, 200); EQ(c[0].y, 100);
+    /* TD_STATUS bounds the active set: count 1 with a second stale
+     * CONTACT is one finger, and a button-strip record consumes
+     * its id so a stale in-panel record for it cannot phantom. */
+    uint8_t cap[TS_FT_REPORT_LEN] = { 0 };
+    cap[2] = 1;
+    cap[3] = 2 << 6; cap[4] = 100; cap[6] = 100;
+    cap[9] = 2 << 6; cap[10] = 50; cap[11] = 1 << 4; cap[12] = 60;
+    EQ(ts_ft_contacts(TS_FT_GENERIC, cap, sizeof(cap), 719, 1279, c, TS_MAX_CONTACTS), 1);
+    cap[2] = 2;
+    cap[3] = 2 << 6; cap[4] = 100;
+    cap[5] = (3 << 4) | (1350 >> 8); cap[6] = 1350 & 0xff;
+    cap[9] = 2 << 6; cap[10] = 50; cap[11] = 3 << 4; cap[12] = 60;
+    EQ(ts_ft_contacts(TS_FT_GENERIC, cap, sizeof(cap), 719, 1279, c, TS_MAX_CONTACTS), 0);
 }
 
 static void test_ft_m06(void)
@@ -312,12 +378,16 @@ static void test_mxt_message(void)
     EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 1);
     EQ(down[0], 1); EQ(slots[0].x, 719); EQ(slots[0].y, 1279);
     EQ(slots[0].w, 7); EQ(slots[0].z, 90);
-    /* Same again: no change. DETECT|RELEASE|PRESS is a merged
-     * release-then-repress: still down. A release message
-     * clears DETECT. Other rid: ignored. */
+    /* Same again: no change. An amplitude-only change is a
+     * change. DETECT|RELEASE|PRESS is a merged
+     * release-then-repress: still down, reported as a restart
+     * (2). A release message clears DETECT. Other rid: ignored. */
     EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 0);
+    msg[6] = 91;
+    EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 1);
+    EQ(slots[0].z, 91);
     msg[1] = 0xe0;
-    EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 0);
+    EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 2);
     EQ(down[0], 1);
     msg[1] = 0x20;   /* RELEASE, no DETECT */
     EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 1);
@@ -344,21 +414,31 @@ static void test_mxt_t100(void)
     uint8_t down[10] = { 0 };
     /* rid 4 = first finger (2 reserved), DETECT|finger, aux bytes */
     uint8_t msg[9] = { 4, 0x90, 100, 0, 200, 0, 55, 9, 0 };
-    EQ(ts_mxt_message(&id, msg, 8, slots, 10, down), 1);
+    EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 1);
     EQ(down[0], 1); EQ(slots[0].x, 100); EQ(slots[0].y, 200);
     EQ(slots[0].z, 55); EQ(slots[0].w, 9);
+    EQ(slots[0].type, TS_FINGER);
+    /* Passive stylus is its own type, and the change shows. */
+    msg[1] = 0xa0;
+    EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 1);
+    EQ(slots[0].type, TS_STYLUS);
+    msg[1] = 0x90;
+    EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 1);
     /* Unknown type: ignored, state kept. Hover: not a touch. */
     msg[1] = 0xb0;
-    EQ(ts_mxt_message(&id, msg, 8, slots, 10, down), 0);
+    EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 0);
     EQ(down[0], 1);
     msg[1] = 0xc0;   /* DETECT|hovering */
-    EQ(ts_mxt_message(&id, msg, 8, slots, 10, down), 1);
+    EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 1);
     EQ(down[0], 0);
-    /* SCRSTATUS rid: ignored. Short T100 message (6) is enough. */
+    /* SCRSTATUS rid: ignored. A read shorter than the declared
+     * T5 payload (9) is truncated: malformed, state untouched. */
     msg[0] = 2; msg[1] = 0x90;
-    EQ(ts_mxt_message(&id, msg, 8, slots, 10, down), 0);
+    EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 0);
     msg[0] = 4;
-    EQ(ts_mxt_message(&id, msg, 6, slots, 10, down), 1);
+    EQ(ts_mxt_message(&id, msg, 6, slots, 10, down), -1);
+    EQ(down[0], 0);
+    EQ(ts_mxt_message(&id, msg, sizeof(msg), slots, 10, down), 1);
     EQ(down[0], 1);
 }
 

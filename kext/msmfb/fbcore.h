@@ -164,6 +164,8 @@ uint32_t fb_count_lit(const uint8_t *row, uint32_t pixels, uint32_t step);
 
 /* XRGB8888 pixel (bytes B, G, R, X) for the swap's background colour. */
 uint32_t fb_bg_pixel(const struct fb_swap *s);
+/* The same colour packed in a frame of `pixel_format` byte order. */
+uint32_t fb_bg_pixel_fmt(const struct fb_swap *s, uint32_t pixel_format);
 
 /* Physical address the MDP pipe fetches from for flip buffer `buf`. */
 uint32_t fb_scanout_addr(const struct fb_geom *g, uint32_t buf);

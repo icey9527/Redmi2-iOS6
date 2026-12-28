@@ -150,8 +150,11 @@ typedef int (*ts_i2c_fn)(void *ctx, uint8_t addr, const uint8_t *w, unsigned wle
 
 /* Probes the FocalTech and Atmel candidate addresses for `board`
  * (power/reset/clocks already done by the caller). 0 and *id filled
- * when exactly one vendor answers; -1 when none does, -2 when both
- * do (wiring or address assumption wrong: stop, do not guess). */
+ * when exactly one vendor answers and is configured; -1 when none
+ * does, -2 when both do (wiring or address assumption wrong: stop,
+ * do not guess), -3 when a candidate ACKed but a transfer or its
+ * configuration failed, so neither "exactly one" nor "none" is
+ * proven (retry the probe; do not dispatch on a guess). */
 int ts_probe(ts_i2c_fn i2c, void *ctx, const struct ts_board *board, struct ts_identity *id);
 
 /* FocalTech classification from the reg 0xbb name bytes alone:
@@ -171,6 +174,11 @@ enum ts_ft_fw ts_ft_classify_model(uint8_t model);
  * the capacitive buttons, not fingers. Returns the contact
  * count, or -1 for a malformed report (bad M06 header/crc,
  * generic count > TS_FT_MAX_POINTS, TS_FT_UNKNOWN). */
+/* Bytes to read for one report of this family: 26 from cmd 0xf9
+ * for M06, else 3 + 6 * slots from reg 0x00 (33 for M09/M12, 63
+ * for the generic/FT6436 report). */
+unsigned ts_ft_report_len(enum ts_ft_fw fw);
+
 int ts_ft_contacts(enum ts_ft_fw fw, const uint8_t *buf, unsigned len,
                    uint16_t max_x, uint16_t max_y,
                    struct ts_contact *out, unsigned max);
@@ -184,10 +192,14 @@ uint32_t ts_mxt_crc24(const uint8_t *buf, unsigned len);
 
 /* One T5 message (mxt_msg_size bytes, report id first) applied to
  * the caller's contact set: T9/T100 finger messages update their
- * slot, releases clear it; other report ids are ignored. Returns
- * 1 if the contact set changed, 0 if not, -1 if malformed. The
- * caller keeps `nslots` entries plus a down[] byte each and
- * re-emits the down ones after draining. */
+ * slot, releases clear it; other report ids are ignored. A read
+ * shorter than mxt_msg_size is malformed and changes nothing.
+ * Returns 1 if the contact set changed, 2 if a T9 DETECT|RELEASE
+ * restarted a live slot (end the old contact, start the new
+ * one), 0 if not, -1 if malformed. The caller keeps `nslots`
+ * entries plus a down[] byte each and must emit after every
+ * message while draining, not only the final set: a press and
+ * release queued in one drain are a tap, not nothing. */
 int ts_mxt_message(const struct ts_identity *id, const uint8_t *msg, unsigned len,
                    struct ts_contact *slots, unsigned nslots, uint8_t *down);
 

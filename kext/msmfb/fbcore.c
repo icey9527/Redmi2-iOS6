@@ -225,6 +225,17 @@ uint32_t fb_count_lit(const uint8_t *row, uint32_t pixels, uint32_t step)
 
 uint32_t fb_bg_pixel(const struct fb_swap *s)
 {
+    return fb_bg_pixel_fmt(s, FB_FMT_BGRA);
+}
+
+uint32_t fb_bg_pixel_fmt(const struct fb_swap *s, uint32_t pixel_format)
+{
+    /* The fill word is stored little-endian into the frame, so its
+     * bytes must be the frame's byte order: B,G,R,X for BGRA,
+     * A,R,G,B for ARGB. Packing BGRA into an ARGB frame (a partial
+     * ARGB base over a non-grey background) rotated the colour. */
+    if (pixel_format == FB_FMT_ARGB)
+        return (uint32_t)s->bg_b << 24 | (uint32_t)s->bg_g << 16 | (uint32_t)s->bg_r << 8;
     return (uint32_t)s->bg_r << 16 | (uint32_t)s->bg_g << 8 | s->bg_b;
 }
 

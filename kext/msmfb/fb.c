@@ -327,8 +327,8 @@ static void src_read(const struct layer_src *s, uint32_t off, void *dst, uint32_
  * layer left out.
  */
 static IOReturn put_layer(struct fbdev *d, int buf, int layer, int mode, uint32_t surface_id,
-                          const struct fb_rect *src, const struct fb_rect *dst, uint32_t bg, uint32_t *unpack,
-                          uint32_t *fmt)
+                          const struct fb_rect *src, const struct fb_rect *dst, const struct fb_swap *swap,
+                          uint32_t *unpack, uint32_t *fmt)
 {
     void *root = surface_root(d);
     if (!root)
@@ -370,7 +370,7 @@ static IOReturn put_layer(struct fbdev *d, int buf, int layer, int mode, uint32_
         if (r != FB_PLAN_EMPTY)
             return kIOReturnBadArgument;
         if (mode == LAYER_COPY)
-            fill32(d->flip_va[buf], bg, d->g.stride * d->g.disp_h);
+            fill32(d->flip_va[buf], swap ? fb_bg_pixel(swap) : 0, d->g.stride * d->g.disp_h);
         return kIOReturnSuccess;
     }
 
@@ -401,7 +401,8 @@ static IOReturn put_layer(struct fbdev *d, int buf, int layer, int mode, uint32_
     }
     if (mode == LAYER_COPY) {
         if (!c.covers_display)
-            fill32(va, bg, d->g.stride * d->g.disp_h);
+            fill32(va, swap ? fb_bg_pixel_fmt(swap, sf.pixel_format) : 0,
+                   d->g.stride * d->g.disp_h);
         if (c.src_pitch == c.dst_pitch && c.row_bytes == c.dst_pitch) {
             src_read(&in, c.src_off, va + c.dst_off, c.row_bytes * c.rows);
         } else {
@@ -590,10 +591,10 @@ IOReturn fb_swap(struct clcd *c, const void *rec, uint32_t len)
         fill32(d->flip_va[buf], bg, d->g.stride * d->g.disp_h);
     } else {
         uint32_t extra = fb_extra_layers(&s, base);
-        r = put_layer(d, buf, base, LAYER_COPY, s.surface[base], &s.src[base], &s.dst[base], bg, &unpack, &fmt);
+        r = put_layer(d, buf, base, LAYER_COPY, s.surface[base], &s.src[base], &s.dst[base], &s, &unpack, &fmt);
         for (int i = base + 1; r == kIOReturnSuccess && i < FB_LAYERS; i++)
             if (extra & (1u << i))
-                put_layer(d, buf, i, LAYER_BLEND, s.surface[i], &s.src[i], &s.dst[i], bg, &unpack, &fmt);
+                put_layer(d, buf, i, LAYER_BLEND, s.surface[i], &s.src[i], &s.dst[i], &s, &unpack, &fmt);
         for (int i = base; i < FB_LAYERS; i++)
             if (s.transform[i] && (i == base || (extra & (1u << i))))
                 warn_once(d, WARN_TRANSFORM, "rotated layer shown unrotated (layer, transform)", (uint32_t)i,
@@ -804,16 +805,37 @@ __attribute__((optimize("Os"))) static int hw_init(struct clcd *c)
         }
     }
 
-    uint32_t vram, vram_size;
+    /* The plain retarget path (no VIG0 switch armed: crop, an
+     * unscaled tall frame, or the crop fallback after a refused
+     * VIG0) keeps LK's OUT_SIZE rectangle, so it is only a 1:1
+     * scanout when that rectangle is the panel. A mismatch here
+     * would otherwise be published as unscaled and scanned out
+     * stretched; leave the console on screen instead. */
+    if (!d->vig_pending && (d->so.out_w != d->g.panel_w || d->so.out_h != d->g.panel_h)) {
+        IOLog("msmfb: LK OUT_SIZE %ux%u is not the panel %ux%u and no VIG0 scaling is armed; "
+              "the console stays\n",
+              d->so.out_w, d->so.out_h, d->g.panel_w, d->g.panel_h);
+        return -1;
+    }
+
+    uint32_t vram = 0, vram_size = 0;
     if (read_vram(&vram, &vram_size)) {
         IOLog("msmfb: no /vram reg in the device tree\n");
         return -1;
     }
+    /* Checked in 64 bits before any narrowing: a /vram base below
+     * the two slots, or a console interval crossing 4 GiB, wrapped
+     * in 32-bit arithmetic into an aligned, plausible flip0. */
+    uint64_t console_end = (uint64_t)d->console_addr + (uint64_t)d->console_stride * d->so.height;
+    if (vram < FB_FLIP_SLOT * FB_FLIP_COUNT || console_end > 0x100000000ull) {
+        IOLog("msmfb: /vram %08x / console %08x-%llx cannot hold the flip buffers\n", vram,
+              d->console_addr, (unsigned long long)console_end);
+        return -1;
+    }
     uint32_t flip0 = fbmem_flip_from_vram(vram);
-    uint32_t console_end = d->console_addr + d->console_stride * d->so.height;
-    if (flip0 < console_end || flip0 & (FB_ALIGN - 1u)) {
-        IOLog("msmfb: /vram %08x leaves no flip buffers after the console (%08x-%08x)\n", vram,
-              d->console_addr, console_end);
+    if ((uint64_t)flip0 < console_end || flip0 & (FB_ALIGN - 1u)) {
+        IOLog("msmfb: /vram %08x leaves no flip buffers after the console (%08x-%llx)\n", vram,
+              d->console_addr, (unsigned long long)console_end);
         return -1;
     }
     d->flip_md = IOMemoryDescriptor_withPhysicalAddress(flip0, FB_FLIP_SLOT * FB_FLIP_COUNT,

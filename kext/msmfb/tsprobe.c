@@ -85,6 +85,11 @@ static unsigned ft_slots(enum ts_ft_fw fw)
                : TS_FT_MAX_POINTS;
 }
 
+unsigned ts_ft_report_len(enum ts_ft_fw fw)
+{
+    return fw == TS_FT_M06 ? TS_FT_M06_LEN : 3u + ft_slots(fw) * 6u;
+}
+
 int ts_ft_contacts(enum ts_ft_fw fw, const uint8_t *buf, unsigned len,
                    uint16_t max_x, uint16_t max_y,
                    struct ts_contact *out, unsigned max)
@@ -107,6 +112,12 @@ int ts_ft_contacts(enum ts_ft_fw fw, const uint8_t *buf, unsigned len,
     } else if (!(buf[2] & 0x0fu)) {
         return 0;   /* TD_STATUS 0: no fingers, whatever stale slots say */
     }
+    /* TD_STATUS bounds the active set: at most that many distinct
+     * down/contact ids are believed, in slot order, so a stale
+     * CONTACT trailing the real fingers cannot phantom. The M06
+     * frame carries no count the parser trusts; its five slots
+     * are the bound. */
+    unsigned active_cap = m06 ? points : (buf[2] & 0x0fu);
     /* Every slot is examined, not just buf[2] of them: UP slots
      * trail the active count, and a lift must not be missed.
      * Events: 0 down, 1 up, 2 contact/move, 3 reserved. Unused
@@ -118,7 +129,7 @@ int ts_ft_contacts(enum ts_ft_fw fw, const uint8_t *buf, unsigned len,
      * M06 down carries bogus coordinates (edt-ft5x06.c), so it is
      * skipped and the contact starts at its first contact/move
      * report. */
-    unsigned n = 0;
+    unsigned n = 0, active = 0;
     uint16_t seen = 0;
     for (unsigned i = 0; i < points && n < max; i++) {
         const uint8_t *p = buf + (m06 ? 5 + i * 4 : 3 + i * 6);
@@ -128,6 +139,13 @@ int ts_ft_contacts(enum ts_ft_fw fw, const uint8_t *buf, unsigned len,
             continue;
         if (!m06 && !p[0] && !p[1] && !p[2] && !p[3] && !p[4] && !p[5])
             continue;
+        if (active >= active_cap)
+            continue;   /* past TD_STATUS: stale, not a finger */
+        active++;
+        /* The id is consumed before the panel filter: a button-strip
+         * record for id k must not let a stale in-panel record for
+         * the same id through as a finger. */
+        seen = (uint16_t)(seen | (uint16_t)(1u << id));
         unsigned x = ((p[0] & 0x0fu) << 8) | p[1];
         unsigned y = ((p[2] & 0x0fu) << 8) | p[3];
         if (fw == TS_FT_EV) {   /* Evervision reports y first */
@@ -137,7 +155,6 @@ int ts_ft_contacts(enum ts_ft_fw fw, const uint8_t *buf, unsigned len,
         }
         if ((max_x && x > max_x) || (max_y && y > max_y))
             continue;   /* button strip / off-panel */
-        seen = (uint16_t)(seen | (uint16_t)(1u << id));
         struct ts_contact *ct = &out[n++];
         zero(ct, sizeof(*ct));
         ct->slot = (uint8_t)id;
@@ -157,8 +174,10 @@ static int ft_read(ts_i2c_fn i2c, void *ctx, uint8_t reg, uint8_t *buf, unsigned
     return i2c(ctx, TS_FT_ADDR, &reg, 1, buf, len);
 }
 
-/* 0: a FocalTech part answered and identified; -1: NACK or the
- * answers do not parse as one (not this vendor). */
+/* 0: a FocalTech part answered and identified; -1: NACK on the
+ * first read, or the answers do not parse as one (not this
+ * vendor); -3: it ACKed the name read but a later transfer
+ * failed, so exclusivity is unproven (ts_probe propagates it). */
 static int probe_focaltech(ts_i2c_fn i2c, void *ctx, const struct ts_board *board,
                            struct ts_identity *id)
 {
@@ -177,6 +196,12 @@ static int probe_focaltech(ts_i2c_fn i2c, void *ctx, const struct ts_board *boar
         if (ft_read(i2c, ctx, TS_FT_REG_CHIP_ID, &id->ft_chip_id, 1) ||
             ft_read(i2c, ctx, TS_FT_REG_FW_ID, id->ft_fw_id, 2) ||
             ft_read(i2c, ctx, TS_FT_REG_VENDOR, &id->ft_vendor_id, 1))
+            return -3;
+        /* A wholly blank identity (chip id 0) is a stuck or foreign
+         * responder, not a FocalTech part: ACK alone is not
+         * identification, and counting it would fake a dual-vendor
+         * board next to a real Atmel. */
+        if (!id->ft_chip_id)
             return -1;
         /* FT6436 (chip id 0x36): 0xa8 is a vendor id, not an EDT
          * model id, so the M09/Evervision table must not see it.
@@ -189,8 +214,9 @@ static int probe_focaltech(ts_i2c_fn i2c, void *ctx, const struct ts_board *boar
         /* A part that ACKs the id registers but returns a report
          * header that cannot be a touch count is not trusted. */
         uint8_t hdr[3];
-        if (ft_read(i2c, ctx, TS_FT_REG_REPORT, hdr, sizeof(hdr)) ||
-            (hdr[2] & 0x0fu) > ft_slots(id->ft_fw))
+        if (ft_read(i2c, ctx, TS_FT_REG_REPORT, hdr, sizeof(hdr)))
+            return -3;
+        if ((hdr[2] & 0x0fu) > ft_slots(id->ft_fw))
             return -1;
     }
     id->slots = ft_slots(id->ft_fw);
@@ -253,8 +279,9 @@ int ts_mxt_parse_info(const uint8_t *buf, unsigned len, struct ts_identity *id)
      * one instance: anything else is a corrupt or foreign block
      * that happened to pass CRC, not a part to dispatch on. */
     unsigned rid = 1;
-    unsigned t44_addr = 0;
-    int seen_t5 = 0, seen_touch = 0;
+    unsigned t44_addr = 0, t5_size = 0, touch_size = 0;
+    unsigned info_end = 7 + 6 * objects + 3;
+    int seen_t5 = 0, seen_touch = 0, seen_t44 = 0;
     for (unsigned i = 0; i < objects; i++) {
         const uint8_t *o = buf + 7 + 6 * i;
         unsigned type = o[0], addr = le16(o + 1);
@@ -264,12 +291,17 @@ int ts_mxt_parse_info(const uint8_t *buf, unsigned len, struct ts_identity *id)
         if (rid > 255u)   /* 0xff is the no-message id */
             return -1;
         unsigned max_id = nrid ? rid - 1 : 0;
-        if (type == 44u)   /* SPT_MESSAGECOUNT */
+        if (type == 44u) {   /* SPT_MESSAGECOUNT: one byte, one instance */
+            if (seen_t44 || instances != 1u || size != 1u)
+                return -1;
+            seen_t44 = 1;
             t44_addr = addr;
+        }
         if (type == TS_MXT_T5) {
-            if (seen_t5)
+            if (seen_t5 || instances != 1u)
                 return -1;
             seen_t5 = 1;
+            t5_size = size;
             out.mxt_t5_addr = (uint16_t)addr;
             /* Last byte is a CRC the host does not enable, except
              * mXT224 (family 0x80) firmware before 2.0. */
@@ -279,6 +311,7 @@ int ts_mxt_parse_info(const uint8_t *buf, unsigned len, struct ts_identity *id)
             if (seen_touch || (type == TS_MXT_T100 && instances != 1u))
                 return -1;
             seen_touch = 1;
+            touch_size = size;
             out.mxt_touch_obj = (uint8_t)type;
             out.mxt_touch_addr = (uint16_t)addr;
             out.mxt_rid_min = (uint8_t)min_id;
@@ -289,10 +322,25 @@ int ts_mxt_parse_info(const uint8_t *buf, unsigned len, struct ts_identity *id)
         }
     }
     /* With T44, T5 must sit directly after it (atmel_mxt_ts.c). */
-    if (t44_addr && out.mxt_t5_addr != t44_addr + 1u)
+    if (seen_t44 && out.mxt_t5_addr != t44_addr + 1u)
         return -1;
     if (!out.mxt_t5_addr || !out.mxt_msg_size || !out.mxt_touch_obj || !out.slots ||
         out.slots > TS_MAX_CONTACTS)
+        return -1;
+    /* A CRC proves the table was copied intact, not that the
+     * objects it describes can be read: the T5 and touch spans
+     * must lie past the info block, inside the 16-bit register
+     * space, clear of each other, and cover every byte the probe
+     * and parsers touch (T9 range ends at +21, T100 yrange at
+     * +25; a T5 payload shorter than a finger message can never
+     * deliver one). */
+    if (out.mxt_t5_addr < info_end || out.mxt_touch_addr < info_end ||
+        (unsigned)out.mxt_t5_addr + t5_size > 0x10000u ||
+        (unsigned)out.mxt_touch_addr + touch_size > 0x10000u ||
+        touch_size < (out.mxt_touch_obj == TS_MXT_T9 ? 22u : 26u) ||
+        out.mxt_msg_size < (out.mxt_touch_obj == TS_MXT_T9 ? 7u : 6u) ||
+        ((unsigned)out.mxt_t5_addr < (unsigned)out.mxt_touch_addr + touch_size &&
+         (unsigned)out.mxt_touch_addr < (unsigned)out.mxt_t5_addr + t5_size))
         return -1;
     *id = out;
     return 0;
@@ -305,6 +353,10 @@ static int mxt_read(ts_i2c_fn i2c, void *ctx, uint8_t addr, uint16_t reg,
     return i2c(ctx, addr, w, 2, buf, len);
 }
 
+/* 0 identified and configured; -1 absent or fully read but not a
+ * maXTouch; -3 ACKed/identified but a later transfer or the
+ * configuration failed, so the board is inconclusive, not
+ * "exactly one vendor" (ts_probe propagates it). */
 static int probe_atmel_at(ts_i2c_fn i2c, void *ctx, uint8_t addr, struct ts_identity *id)
 {
     uint8_t buf[7 + 6 * TS_MXT_MAX_OBJECTS + 3];
@@ -314,50 +366,57 @@ static int probe_atmel_at(ts_i2c_fn i2c, void *ctx, uint8_t addr, struct ts_iden
     if (!objects || objects > TS_MXT_MAX_OBJECTS)
         return -1;
     unsigned rest = 6 * objects + 3;
-    if (mxt_read(i2c, ctx, addr, 7, buf + 7, rest) ||
-        ts_mxt_parse_info(buf, 7 + rest, id))
+    if (mxt_read(i2c, ctx, addr, 7, buf + 7, rest))
+        return -3;
+    if (ts_mxt_parse_info(buf, 7 + rest, id))
         return -1;
     id->i2c_addr = addr;
     /* Coordinate range from the touch object: T9 range at +18
-     * (x,y LE16), T100 xrange at +13 and yrange at +24. A zero
-     * range means the part was never configured for this panel:
-     * still identified, but max stays 0 and the caller must not
-     * report touches until a config is known. The orient/cfg
+     * (x,y LE16), T100 xrange at +13 and yrange at +24. Every
+     * configuration read is required: a failed orient/cfg read
+     * would leave the maxima unswapped, a failed TCHAUX read
+     * would invent "no aux bytes", and a zero range means the
+     * part was never configured for this panel (max 0 reads as
+     * unbounded in ts_mxt_message, so it must not be published
+     * as ready). All of those are -3, identified but unusable,
+     * never a silently half-configured identity. The orient/cfg
      * xy-switch bit (T9 +9 bit 0, T100 CFG1 +1 bit 5) makes the
      * device report swapped axes, so the range maxima swap to
      * match the reports (atmel_mxt_ts.c swaps max_x/max_y the
      * same way; invert bits are applied by the device itself).
      * T100 TCHAUX at +3 says which aux bytes follow the
-     * coordinates in a message, in vect/ampl/area order. */
+     * coordinates in a message, in vect/ampl/area order; the
+     * declared T5 payload must cover them. */
     if (id->mxt_touch_obj == TS_MXT_T9) {
-        uint8_t r[4];
-        if (!mxt_read(i2c, ctx, addr, (uint16_t)(id->mxt_touch_addr + 18), r, 4)) {
-            id->max_x = le16(r);
-            id->max_y = le16(r + 2);
-        }
-        uint8_t orient;
-        if (!mxt_read(i2c, ctx, addr, (uint16_t)(id->mxt_touch_addr + 9), &orient, 1))
-            id->mxt_xy_switch = orient & 1u;
+        uint8_t r[4], orient;
+        if (mxt_read(i2c, ctx, addr, (uint16_t)(id->mxt_touch_addr + 18), r, 4) ||
+            mxt_read(i2c, ctx, addr, (uint16_t)(id->mxt_touch_addr + 9), &orient, 1))
+            return -3;
+        id->max_x = le16(r);
+        id->max_y = le16(r + 2);
+        id->mxt_xy_switch = orient & 1u;
     } else {
-        uint8_t r[2];
-        if (!mxt_read(i2c, ctx, addr, (uint16_t)(id->mxt_touch_addr + 13), r, 2))
-            id->max_x = le16(r);
-        if (!mxt_read(i2c, ctx, addr, (uint16_t)(id->mxt_touch_addr + 24), r, 2))
-            id->max_y = le16(r);
-        uint8_t cfg;
-        if (!mxt_read(i2c, ctx, addr, (uint16_t)(id->mxt_touch_addr + 1), &cfg, 1))
-            id->mxt_xy_switch = (cfg >> 5) & 1u;
-        uint8_t tchaux;
-        if (!mxt_read(i2c, ctx, addr, (uint16_t)(id->mxt_touch_addr + 3), &tchaux, 1)) {
-            unsigned aux = 6;
-            if (tchaux & 1u)
-                aux++;          /* vect: not carried */
-            if (tchaux & 2u)
-                id->mxt_aux_ampl = (uint8_t)aux++;
-            if (tchaux & 4u)
-                id->mxt_aux_area = (uint8_t)aux++;
-        }
+        uint8_t rx[2], ry[2], cfg, tchaux;
+        if (mxt_read(i2c, ctx, addr, (uint16_t)(id->mxt_touch_addr + 13), rx, 2) ||
+            mxt_read(i2c, ctx, addr, (uint16_t)(id->mxt_touch_addr + 24), ry, 2) ||
+            mxt_read(i2c, ctx, addr, (uint16_t)(id->mxt_touch_addr + 1), &cfg, 1) ||
+            mxt_read(i2c, ctx, addr, (uint16_t)(id->mxt_touch_addr + 3), &tchaux, 1))
+            return -3;
+        id->max_x = le16(rx);
+        id->max_y = le16(ry);
+        id->mxt_xy_switch = (cfg >> 5) & 1u;
+        unsigned aux = 6;
+        if (tchaux & 1u)
+            aux++;              /* vect: not carried */
+        if (tchaux & 2u)
+            id->mxt_aux_ampl = (uint8_t)aux++;
+        if (tchaux & 4u)
+            id->mxt_aux_area = (uint8_t)aux++;
+        if (aux > id->mxt_msg_size)
+            return -3;          /* T5 too short for its own aux bytes */
     }
+    if (!id->max_x || !id->max_y)
+        return -3;
     if (id->mxt_xy_switch) {
         uint16_t t = id->max_x;
         id->max_x = id->max_y;
@@ -375,7 +434,13 @@ int ts_mxt_message(const struct ts_identity *id, const uint8_t *msg, unsigned le
     unsigned rid = msg[0];
     if (rid < id->mxt_rid_min || rid > id->mxt_rid_max)
         return 0;   /* T6 status, keys, ...: not a finger */
-    if (len < (id->mxt_touch_obj == TS_MXT_T9 ? 7u : 6u))
+    /* The declared T5 payload is the message: a shorter read is
+     * truncated (its aux bytes, and maybe its release, are
+     * missing) and must not mutate the contact set. */
+    if (len < (id->mxt_touch_obj == TS_MXT_T9 ? 7u : 6u) ||
+        (id->mxt_msg_size && len < id->mxt_msg_size) ||
+        (id->mxt_aux_ampl && len <= id->mxt_aux_ampl) ||
+        (id->mxt_aux_area && len <= id->mxt_aux_area))
         return -1;
     unsigned slot = rid - id->mxt_rid_min;
     if (id->mxt_touch_obj == TS_MXT_T100) {
@@ -389,7 +454,7 @@ int ts_mxt_message(const struct ts_identity *id, const uint8_t *msg, unsigned le
     zero(&c, sizeof(c));
     c.slot = (uint8_t)slot;
     c.type = TS_FINGER;
-    int touching;
+    int touching, restart = 0;
     if (id->mxt_touch_obj == TS_MXT_T9) {
         unsigned status = msg[1];
         unsigned x = (msg[2] << 4) | (msg[4] >> 4);
@@ -406,15 +471,19 @@ int ts_mxt_message(const struct ts_identity *id, const uint8_t *msg, unsigned le
         /* DETECT alone decides (atmel_mxt_ts.c): a release
          * message clears DETECT, and DETECT|RELEASE together
          * means release-then-repress merged by a slow host, so
-         * the finger is down at these coordinates. */
+         * the finger is down at these coordinates -- but it is a
+         * new contact, reported as a restart (return 2) when the
+         * slot was already down, so the consumer can end the old
+         * one instead of seeing one uninterrupted touch. */
         touching = (status & 0x80u) != 0;
+        restart = touching && (status & 0x20u) && down[slot];
     } else {
         unsigned status = msg[1];
         c.x = le16(msg + 2);
         c.y = le16(msg + 4);
-        if (id->mxt_aux_ampl && len > id->mxt_aux_ampl)
+        if (id->mxt_aux_ampl)
             c.z = msg[id->mxt_aux_ampl];
-        if (id->mxt_aux_area && len > id->mxt_aux_area)
+        if (id->mxt_aux_area)
             c.w = msg[id->mxt_aux_area];
         /* Type (status bits 6..4): 1 finger, 2 passive stylus,
          * 5 glove touch; 4 is hovering (not a touch) and 6 a
@@ -425,15 +494,19 @@ int ts_mxt_message(const struct ts_identity *id, const uint8_t *msg, unsigned le
             type != 5u && type != 6u)
             return 0;
         touching = (status & 0x80u) && (type == 1u || type == 2u || type == 5u);
+        if (type == 2u)
+            c.type = TS_STYLUS;
     }
     if (touching && ((id->max_x && c.x > id->max_x) ||
                      (id->max_y && c.y > id->max_y)))
         touching = 0;   /* button strip / off-panel */
-    int changed = down[slot] != (uint8_t)touching ||
-                  (touching && (slots[slot].x != c.x || slots[slot].y != c.y));
+    int changed = restart || down[slot] != (uint8_t)touching ||
+                  (touching && (slots[slot].x != c.x || slots[slot].y != c.y ||
+                                slots[slot].z != c.z || slots[slot].w != c.w ||
+                                slots[slot].type != c.type));
     slots[slot] = c;
     down[slot] = (uint8_t)touching;
-    return changed;
+    return restart && touching ? 2 : changed;
 }
 
 /* ---- dispatch ---- */
@@ -443,12 +516,18 @@ int ts_probe(ts_i2c_fn i2c, void *ctx, const struct ts_board *board, struct ts_i
     if (!i2c || !board || !id)
         return -1;
     struct ts_identity ft, mxt_lo, mxt_hi;
-    int have_ft = !probe_focaltech(i2c, ctx, board, &ft);
-    int have_lo = !probe_atmel_at(i2c, ctx, TS_MXT_ADDR_LO, &mxt_lo);
-    int have_hi = !probe_atmel_at(i2c, ctx, TS_MXT_ADDR_HI, &mxt_hi);
+    int r_ft = probe_focaltech(i2c, ctx, board, &ft);
+    int r_lo = probe_atmel_at(i2c, ctx, TS_MXT_ADDR_LO, &mxt_lo);
+    int r_hi = probe_atmel_at(i2c, ctx, TS_MXT_ADDR_HI, &mxt_hi);
+    int have_ft = !r_ft, have_lo = !r_lo, have_hi = !r_hi;
     int have_mxt = have_lo || have_hi;
     if ((have_ft && have_mxt) || (have_lo && have_hi))
         return -2;
+    /* A candidate that ACKed but could not be read to a verdict
+     * leaves exclusivity unproven: never resolve it by guessing
+     * the other vendor, and never report it as "none". */
+    if (r_ft == -3 || r_lo == -3 || r_hi == -3)
+        return -3;
     if (!have_ft && !have_mxt)
         return -1;
     *id = have_ft ? ft : have_lo ? mxt_lo : mxt_hi;
