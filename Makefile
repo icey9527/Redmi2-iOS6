@@ -370,6 +370,10 @@ $(OUT)/host/test_tscore: tests/host/test_tscore.c $(KEXT_DIR)/tscore.c $(KEXT_DI
 	mkdir -p $(OUT)/host
 	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -I$(KEXT_DIR) tests/host/test_tscore.c $(KEXT_DIR)/tscore.c -o $@
+$(OUT)/host/test_tsprobe: tests/host/test_tsprobe.c $(KEXT_DIR)/tsprobe.c $(KEXT_DIR)/tsprobe.h $(KEXT_DIR)/tscore.h
+	mkdir -p $(OUT)/host
+	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -I$(KEXT_DIR) tests/host/test_tsprobe.c $(KEXT_DIR)/tsprobe.c -o $@
 $(OUT)/host/test_rpmcore: tests/host/test_rpmcore.c $(KEXT_DIR)/rpmcore.c $(KEXT_DIR)/rpmcore.h
 	mkdir -p $(OUT)/host
 	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -453,7 +457,7 @@ h2isp:
 	bash user/h2isp/build.sh
 
 test: $(OUT)/host/test_host $(OUT)/host/test_mon $(OUT)/host/mon_render $(OUT)/host/test_fbcore $(OUT)/host/test_sdcore \
-      $(OUT)/host/test_aes $(OUT)/host/test_tscore $(OUT)/host/test_rpmcore $(OUT)/host/test_hidcore \
+      $(OUT)/host/test_aes $(OUT)/host/test_tscore $(OUT)/host/test_tsprobe $(OUT)/host/test_rpmcore $(OUT)/host/test_hidcore \
       $(OUT)/host/test_wcnsscore $(OUT)/host/test_wlancore $(OUT)/host/test_a80211 $(OUT)/host/test_wpa $(OUT)/host/test_pixconv \
       $(OUT)/host/test_btcore $(OUT)/host/test_hubcore $(OUT)/host/test_vibcore $(OUT)/host/test_tempcore $(OUT)/host/test_ipccore \
       $(OUT)/host/test_convert $(OUT)/host/test_h2isp $(OUT)/host/test_bc3
@@ -466,6 +470,7 @@ test: $(OUT)/host/test_host $(OUT)/host/test_mon $(OUT)/host/mon_render $(OUT)/h
 	$(OUT)/host/test_sdcore
 	$(OUT)/host/test_aes
 	$(OUT)/host/test_tscore
+	$(OUT)/host/test_tsprobe
 	$(OUT)/host/test_rpmcore
 	$(OUT)/host/test_hidcore
 	$(OUT)/host/test_pixconv
