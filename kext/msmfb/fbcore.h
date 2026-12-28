@@ -52,12 +52,18 @@ int fb_base_layer(const struct fb_swap *s);
 uint32_t fb_extra_layers(const struct fb_swap *s, int base);
 
 /*
- * Display geometry. The panel is what LK lit (540 x 960 on surnia).
+ * Display geometry. The panel is what LK lit (540 x 960 on surnia,
+ * 720 x 1280 on the Redmi 2; both 9:16).
  *
- * Tall (the default when the panel is 9:16, as surnia's is): QuartzCore
- * gets an iPhone 5's 640 x 1136 display, and the MDP's VIG0 pipe scales
- * the whole frame down to the panel (0.844 both ways; 9:16 and 640:1136
- * differ by 0.15%). Nothing is cropped (crop_x 0, shown_w = disp_w).
+ * Tall (the default when the panel is 9:16): QuartzCore gets an iPhone 5's
+ * 640 x 1136 display, and the MDP's VIG0 pipe scales the whole frame to
+ * the panel -- down on surnia (0.844 both ways), up on the Redmi 2
+ * (720/640 = 1.125 across, 1280/1136 = 1.127 down; 9:16 and 640:1136
+ * differ by 0.15% either way). Nothing is cropped (crop_x 0,
+ * shown_w = disp_w), and the flip buffers hold the 640 x 1136 frame,
+ * never a panel-sized one, so the panel may be larger than FB_MAX_W x
+ * FB_MAX_H (fbmem.h). FB_PANEL_MAX is the largest panel accepted: a
+ * bigger one needs the VIG0 SMP line-buffer sizing rechecked first.
  *
  * Crop (tall == 0, or a panel that is not 9:16): iOS 6 lays out for a 2:3
  * screen, so the display reported to QuartzCore is as tall as the panel
@@ -66,10 +72,14 @@ uint32_t fb_extra_layers(const struct fb_swap *s, int base);
  * (the centre rounded down to 16 pixels, keeping the fetch address 64-byte
  * aligned: 48 of the 100 extra columns go left on surnia). A panel that is
  * already that wide or wider, or one whose 2:3 width would not fit a flip
- * buffer (640 x 1136), is reported as it is.
+ * buffer (640 x 1136), is reported as it is. A panel larger than a flip
+ * buffer has no crop geometry at all (its 1:1 frame would not fit) and
+ * is refused: without VIG0 scaling there is nothing correct to show.
  */
 #define FB_TALL_W 640u
 #define FB_TALL_H 1136u
+#define FB_PANEL_MAX_W 720u
+#define FB_PANEL_MAX_H 1280u
 
 struct fb_geom {
     uint32_t panel_w, panel_h;
@@ -80,7 +90,8 @@ struct fb_geom {
     int scaled;               /* the frame is scaled to the panel (tall) */
 };
 
-/* 0, or -1 when the panel is larger than a flip buffer can hold. */
+/* 0, or -1 when no geometry fits: panel past FB_PANEL_MAX, or a crop
+ * (unscaled) panel larger than a flip buffer can hold. */
 int fb_geom_init(struct fb_geom *g, uint32_t panel_w, uint32_t panel_h, int tall);
 
 /*

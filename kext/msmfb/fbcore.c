@@ -69,14 +69,15 @@ static int is_9_16(uint32_t w, uint32_t h)
 
 int fb_geom_init(struct fb_geom *g, uint32_t panel_w, uint32_t panel_h, int tall)
 {
-    if (!panel_w || !panel_h || panel_h > FB_MAX_H)
-        return -1;
-    if (panel_w > FB_MAX_W)
+    if (!panel_w || !panel_h || panel_w > FB_PANEL_MAX_W || panel_h > FB_PANEL_MAX_H)
         return -1;
     g->panel_w = panel_w;
     g->panel_h = panel_h;
-    /* Downscale only: the VIG scaler is set up for a smaller panel. */
-    if (tall && is_9_16(panel_w, panel_h) && panel_w <= FB_TALL_W && panel_h <= FB_TALL_H &&
+    /* Scaled either way: surnia's panel is smaller than the frame, the
+     * Redmi 2's (720 x 1280) larger, so its phase steps are under 1.0
+     * (fb_phase_step(640, 720), fb_phase_step(1136, 1280)). The flip
+     * buffer holds the frame, not the panel, in both cases. */
+    if (tall && is_9_16(panel_w, panel_h) &&
         FB_TALL_W <= FB_MAX_W && FB_TALL_H <= FB_MAX_H) {
         g->disp_w = FB_TALL_W;
         g->disp_h = FB_TALL_H;
@@ -86,6 +87,10 @@ int fb_geom_init(struct fb_geom *g, uint32_t panel_w, uint32_t panel_h, int tall
         g->scaled = panel_w != FB_TALL_W || panel_h != FB_TALL_H;
         return 0;
     }
+    /* Crop is 1:1, so its frame is panel-sized and must fit a flip
+     * buffer; a larger panel (720 x 1280) is tall-only. */
+    if (panel_w > FB_MAX_W || panel_h > FB_MAX_H)
+        return -1;
     uint32_t w = (panel_h * 2u / 3u) & ~1u;
     if (w < panel_w || w > FB_MAX_W)
         w = panel_w;

@@ -127,8 +127,9 @@ static void test_geom(void)
     CHECK_EQ(g.disp_w, 640);
     CHECK_EQ(g.disp_h, 1136);
     CHECK_EQ(g.crop_x, 0);
-    CHECK_EQ(fb_geom_init(&g, 720, 1280, 0), -1);  /* larger than a flip buffer */
-    CHECK_EQ(fb_geom_init(&g, 720, 1280, 1), -1);
+    CHECK_EQ(fb_geom_init(&g, 720, 1280, 0), -1);  /* crop: larger than a flip buffer */
+    CHECK_EQ(fb_geom_init(&g, 736, 1280, 1), -1);  /* past FB_PANEL_MAX_W */
+    CHECK_EQ(fb_geom_init(&g, 720, 1296, 1), -1);  /* past FB_PANEL_MAX_H */
     CHECK_EQ(fb_geom_init(&g, 0, 960, 1), -1);
     /* The largest display fits a slot. */
     CHECK((uint64_t)FB_MAX_W * FB_MAX_H * 4u <= FB_FLIP_SLOT);
@@ -151,6 +152,18 @@ static void test_geom_tall(void)
     CHECK_EQ(fb_geom_init(&g, 640, 1136, 1), 0);
     CHECK_EQ(g.disp_h, 1136);
     CHECK(!g.scaled);
+    /* Redmi 2: the same frame scaled up to a 720x1280 panel. The flip
+     * buffer still holds 640x1136, so it fits its slot unchanged. */
+    CHECK_EQ(fb_geom_init(&g, 720, 1280, 1), 0);
+    CHECK_EQ(g.panel_w, 720);
+    CHECK_EQ(g.panel_h, 1280);
+    CHECK_EQ(g.disp_w, 640);
+    CHECK_EQ(g.disp_h, 1136);
+    CHECK_EQ(g.crop_x, 0);
+    CHECK_EQ(g.shown_w, 640);
+    CHECK_EQ(g.stride, 2560);
+    CHECK(g.scaled);
+    CHECK(g.stride * g.disp_h <= FB_FLIP_SLOT);
     /* Not 9:16 (a 2:3 panel, a 3:4 one): cropped as before. */
     CHECK_EQ(fb_geom_init(&g, 640, 960, 1), 0);
     CHECK_EQ(g.disp_h, 960);
@@ -163,9 +176,12 @@ static void test_geom_tall(void)
     CHECK_EQ(fb_geom_init(&g, 540, 900, 1), 0);
     CHECK(!g.scaled);
 
-    /* Scaler steps, 1.0 = 1 << 21: 640/540 and 1136/960. */
+    /* Scaler steps, 1.0 = 1 << 21: 640/540 and 1136/960 down to surnia,
+     * 640/720 and 1136/1280 up to the Redmi 2 (both under 1.0). */
     CHECK_EQ(fb_phase_step(640, 540), 2485513u);    /* 1.18519 */
     CHECK_EQ(fb_phase_step(1136, 960), 2481629u);   /* 1.18333 */
+    CHECK_EQ(fb_phase_step(640, 720), 1864135u);    /* 0.88889 */
+    CHECK_EQ(fb_phase_step(1136, 1280), 1861222u);  /* 0.88750 */
     CHECK_EQ(fb_phase_step(540, 540), 1u << 21);
     CHECK_EQ(fb_phase_step(1, 0), 0);
 

@@ -21,8 +21,9 @@
  *    pipes on mixer 0 (CTL0 LAYER0 stage bits, mdp_pick.c stage_shift)
  *    instead of logging them once and leaving them out.
  *  - Scaled layers: a swap whose source and destination sizes differ is
- *    refused. (The whole frame is scaled: in tall mode VIG0 shrinks iOS's
- *    640 x 1136 frame onto the panel, mdp_vig_switch.)
+ *    refused. (The whole frame is scaled: in tall mode VIG0 scales iOS's
+ *    640 x 1136 frame onto the panel -- down to surnia's 540 x 960, up to
+ *    the Redmi 2's 720 x 1280 -- mdp_vig_switch.)
  *  - Vsync from the MDP interrupt (MDSS IRQ 72 on msm8916) instead of a
  *    timer: needs this kernel's interrupt controller to deliver GIC SPIs
  *    to an IOInterruptEventSource.
@@ -765,12 +766,15 @@ __attribute__((optimize("Os"))) static int hw_init(struct clcd *c)
     d->console_addr = d->so.addr;
     d->console_stride = d->so.stride;
     /* Tall: iOS draws an iPhone 5 frame (640 x 1136) and VIG0 scales it to
-     * the panel. msmfb_tall=0: the 640 x 960 frame, cropped (as before).
-     * msmfb_tall=2: VIG0 without scaling, the frame's top-left 540 x 960
-     * (an A/B test of the pipe switch against the scaler). */
+     * the panel (down to 540 x 960, up to 720 x 1280). msmfb_tall=0: the
+     * 640 x 960 frame, cropped (as before; refused on a panel larger
+     * than a flip buffer). msmfb_tall=2: VIG0 without scaling, the
+     * frame's top-left panel-sized piece (an A/B test of the pipe switch
+     * against the scaler) -- only where that piece fits the frame, so a
+     * 720 x 1280 panel scales as tall=1 instead of fetching past it. */
     int tall = 1;
     PE_parse_boot_argn("msmfb_tall", &tall, sizeof(tall));
-    d->vig_noscale = tall == 2;
+    d->vig_noscale = tall == 2 && d->so.width <= FB_TALL_W && d->so.height <= FB_TALL_H;
     if (fb_geom_init(&d->g, d->so.width, d->so.height, tall)) {
         IOLog("msmfb: panel %ux%u does not fit a flip buffer\n", d->so.width, d->so.height);
         return -1;
@@ -778,10 +782,14 @@ __attribute__((optimize("Os"))) static int hw_init(struct clcd *c)
     if (d->g.scaled) {
         int rc = mdp_vig_check(&d->so, &d->vig);
         if (rc) {
-            IOLog("msmfb: no VIG0 scaling (%d, layer %x, smp %x %x %x / %x %x %x): crop\n", rc, d->vig.layer0,
+            IOLog("msmfb: no VIG0 scaling (%d, layer %x, smp %x %x %x / %x %x %x)\n", rc, d->vig.layer0,
                   d->vig.alloc_w[0], d->vig.alloc_w[1], d->vig.alloc_w[2], d->vig.alloc_r[0], d->vig.alloc_r[1],
                   d->vig.alloc_r[2]);
-            fb_geom_init(&d->g, d->so.width, d->so.height, 0);
+            /* Crop where a 1:1 frame fits; on a larger panel there is no
+             * unscaled geometry, so leave the console on screen rather
+             * than scan a 640-wide frame out as 720 wide. */
+            if (fb_geom_init(&d->g, d->so.width, d->so.height, 0))
+                return -1;
         } else {
             d->vig_pending = 1;
             IOLog("msmfb: tall: stage %u, smp %u (lk %u) %x %x %x\n", d->vig.stage, d->vig.blocks,
