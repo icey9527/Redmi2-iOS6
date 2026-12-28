@@ -494,7 +494,7 @@ test: $(OUT)/host/test_host $(OUT)/host/test_mon $(OUT)/host/mon_render $(OUT)/h
 lint:
 	for f in $(SHIM_C); do src=$(SRC)/$$f; [ -f $$src ] || src=kext/msmaudio/$$f; \
 	    clang --target=armv7a-none-eabi -ffreestanding -fsyntax-only -std=c11 \
-	    -Wall -Wextra -Werror -Wno-unused-parameter -I$(INC) -Ikext/msmio -Ikext/msmaudio $$src || exit 1; done
+	    -Wall -Wextra -Werror -Wno-unused-parameter -I$(INC) -Ikext/msmio -Ikext/msmaudio -Ikext/msmfb $$src || exit 1; done
 	for f in $(MON_C); do clang --target=armv7a-none-eabi -ffreestanding -fsyntax-only -std=c11 \
 	    -Wall -Wextra -Werror -Wno-unused-parameter -I$(INC) -Imon mon/$$f || exit 1; done
 
