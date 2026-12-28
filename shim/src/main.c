@@ -1260,7 +1260,9 @@ void shim_main(const struct boot_entry *be)
     int wdt_ok = watchdog_verdict();
     int parked = smp_probe(cfg.cpus);
     if (cfg.cpus > 1)
-        klog(CON_NORMAL, "smp: %d of %u other cores parked\n", parked, cfg.cpus - 1u);
+        /* smp_probe caps the count at the four cores there are. */
+        klog(CON_NORMAL, "smp: %d of %u other cores parked\n", parked,
+             (cfg.cpus > 4u ? 4u : cfg.cpus) - 1u);
 
     wcnss_stage(payload_base, wcnss_bad ? 0 : payload_size);    /* uncached: its memory is not in the map */
     int modem_ok = 0;

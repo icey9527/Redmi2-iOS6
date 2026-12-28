@@ -342,6 +342,27 @@ class KernelToolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             kpatch.apply(k, [(0x90000000, 0, 0, "outside", 3)])
 
+    def test_kpatch_refuses_overlapping_and_ambiguous_words(self):
+        k = self.macho([0, 0, 0, 0])
+        # Misaligned: the second word would overwrite half of the first.
+        with self.assertRaises(ValueError):
+            kpatch.apply(k, [(0x80001000, 0, 0xAAAAAAAA, "a", 1),
+                             (0x80001002, 0, 0xBBBBBBBB, "b", 2)])
+        # Two segments covering the same VA: the loader copies both in order,
+        # so patching the first copy would be overwritten by the second.
+        body = struct.pack("<4I", 0, 0, 0, 0)
+        segs = b"".join(struct.pack("<II16s8I", 1, 56, b"__TEXT", 0x80001000, 0x1000,
+                                    28 + 2 * 56 + i * len(body), len(body), 5, 5, 0, 0)
+                        for i in range(2))
+        hdr = struct.pack("<7I", 0xFEEDFACE, 12, 9, 2, 2, len(segs), 0)
+        with self.assertRaises(ValueError):
+            kpatch.apply(hdr + segs + body + body, [(0x80001000, 0, 1, "a", 1)])
+        # filesize beyond vmsize: the shim's loader refuses this layout.
+        seg = struct.pack("<II16s8I", 1, 56, b"__TEXT", 0x80001000, 4, 84, 16, 5, 5, 0, 0)
+        hdr = struct.pack("<7I", 0xFEEDFACE, 12, 9, 2, 1, len(seg), 0)
+        with self.assertRaises(ValueError):
+            kpatch.apply(hdr + seg + body, [(0x80001000, 0, 1, "a", 1)])
+
     def test_repo_patch_list_parses(self):
         p = kpatch.load_patches(os.path.join(HERE, "..", "patches", "10B329-n94.kpatch"))
         self.assertTrue(p)
@@ -591,6 +612,22 @@ class HookTests(unittest.TestCase):
     @unittest.skipUnless(__import__("shutil").which("arm-none-eabi-as"), "no arm-none-eabi toolchain")
     def test_lvlfix_hook_matches_kpatch(self):
         self.check("lvlfix.s", "80083c00", 10)
+
+    @unittest.skipUnless(__import__("shutil").which("arm-none-eabi-as"), "no arm-none-eabi toolchain")
+    def test_hookasm_refuses_unaligned_base_and_stray_sections(self):
+        import subprocess
+        hook = os.path.join(self.ROOT, "patches", "hooks", "smp.s")
+        r = subprocess.run([sys.executable, "-I", os.path.join(self.ROOT, "tools", "hookasm.py"),
+                            hook, "800839a2"], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "h.s")
+            with open(src, "w") as f:
+                f.write(".section .rodata\n.word 0x12345678\n.text\n.arm\n.globl f\nf: bx lr\n")
+            r = subprocess.run([sys.executable, "-I", os.path.join(self.ROOT, "tools", "hookasm.py"),
+                                src, "800839a0"], capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(".rodata", r.stderr)
 
     def check(self, hook, base, least):
         import subprocess

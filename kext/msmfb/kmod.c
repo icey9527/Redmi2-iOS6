@@ -32,7 +32,8 @@ _Static_assert(sizeof(struct kmod_info) == 168, "kmod_info");
 void smp_report(void)
 {
     if (msm_readl(MB(SMP_MB_MAGIC)) != SMP_MAGIC) {
-        IOLog("msmsmp: the shim started no other cores (config cpus=1)\n");
+        /* cpus=1, or the probe gave up before setting the magic (smp.c). */
+        IOLog("msmsmp: no valid shim probe (cpus=1, or the firmware refused)\n");
         return;
     }
     IOLog("msmsmp: TZ boot address call: legacy %x, smccc %x; cores asked %x\n", msm_readl(MB(SMP_MB_SCM_LEGACY)),
@@ -60,16 +61,26 @@ void smp_publish(void *service)
         return;
     }
     /* AppleARMCPU waits for a service with IOFunctionParent<phandle> = empty
-     * data, the phandle as "%08lX" of the property's first word. */
+     * data, the phandle as "%08lX" of the property's first word. Dispatch is
+     * enabled only once both parents are published: with one missing, the
+     * waiter for it never wakes, and claiming success would hide that. */
     void *empty = OSData_withCapacity(0);
-    sym_call = OSSymbol_withCStringNoCopy("callAppleARMFunction");
-    if (!empty || !sym_call) {
+    const void *sym = OSSymbol_withCStringNoCopy("callAppleARMFunction");
+    if (!empty || !sym) {
         IOLog("msmsmp: no memory: cpu1 stays parked\n");
+        if (empty)
+            os_release(empty);
         return;
     }
-    IORegistryEntry_setPropertyObj(service, "IOFunctionParent0E000000", empty);   /* SMP_PH_AIC */
-    IORegistryEntry_setPropertyObj(service, "IOFunctionParent10000000", empty);   /* SMP_PH_PMGR */
+    int aic = IORegistryEntry_setPropertyObj(service, "IOFunctionParent0E000000", empty);   /* SMP_PH_AIC */
+    int pmgr = IORegistryEntry_setPropertyObj(service, "IOFunctionParent10000000", empty);  /* SMP_PH_PMGR */
     os_release(empty);
+    if (!aic || !pmgr) {
+        IOLog("msmsmp: publishing CPU platform functions failed (aic %d, pmgr %d): cpu1 stays parked\n",
+              aic, pmgr);
+        return;
+    }
+    sym_call = sym;
     IOLog("msmsmp: CPU platform functions published (enable_core, IPIs as SGI %u)\n", SMP_IPI_SGI);
 }
 
@@ -118,9 +129,14 @@ int smp_platform_function(const void *sym, void *p1, void *p2, IOReturn *ret)
         IODelay(1000);
         us += 1000;
     }
-    IOLog("msmsmp: cpu%u after %d us: pen %x, cpu_machine_init %x\n", arg, us,
-          msm_readl(MB(SMP_MB_ALIVE + 4u * arg)), *seen);
-    *ret = kIOReturnSuccess;
+    uint32_t pen = msm_readl(MB(SMP_MB_ALIVE + 4u * arg));
+    IOLog("msmsmp: cpu%u after %d us: pen %x, cpu_machine_init %x\n", arg, us, pen, *seen);
+    /* Success only on progress: the core left the pen and reached
+     * cpu_machine_init. Reporting success for a core still in WFE (or lost
+     * between the pen and the hook) leaves the caller waiting on a CPU that
+     * is not running. The release stays written either way: a late core may
+     * still consume it, so it is not cleared or retried blindly. */
+    *ret = pen == (SMP_ALIVE | SMP_LEFT | arg) && *seen ? kIOReturnSuccess : kIOReturnTimeout;
     return 1;
 }
 

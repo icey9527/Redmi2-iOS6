@@ -70,7 +70,18 @@ static uint32_t scm_buffered_boot_addr(uint32_t flags, uint32_t addr)
     do
         r = smc_call4(1u, (uint32_t)(uintptr_t)&context_id, (uint32_t)(uintptr_t)blk, 0);
     while (r == 1u && ++tries < 100);   /* SCM_INTERRUPTED: call again */
-    return r;
+    if (r)
+        return r;
+    /* Submission is not completion: the response header's is_complete is
+     * set when the boot address is installed (Linux's scm_legacy_call waits
+     * for it). Powering a core up before that starts it at whatever address
+     * the firmware had. Bounded, unlike Linux: on timeout the cores stay
+     * off and the caller reports the failure. */
+    uint64_t t0 = timer_us();
+    while (!blk[8] && timer_us() - t0 < 100000u)
+        ;
+    __asm__ volatile("dsb sy" ::: "memory");
+    return blk[8] ? 0 : (uint32_t)-110;   /* -ETIMEDOUT */
 }
 
 /*
@@ -162,8 +173,11 @@ int smp_probe(unsigned ncpus)
             rs = smc_call4(0x82000101u, 2u, flags, SMP_PEN_PHYS);
             mb_write(SMP_MB_SCM_SMCCC, rs);
         }
-        klog(rl && rs ? CON_BAD : CON_NORMAL, "smp: TZ boot address %08x for cores %x: legacy %d%s%d\n",
-             SMP_PEN_PHYS, want, (int)rl, rs == SMP_NOT_TRIED ? "" : ", smccc ", rs == SMP_NOT_TRIED ? 0 : (int)rs);
+        if (rs == SMP_NOT_TRIED)
+            klog(CON_NORMAL, "smp: TZ boot address %08x for cores %x: legacy %d\n", SMP_PEN_PHYS, want, (int)rl);
+        else
+            klog(rl && rs ? CON_BAD : CON_NORMAL, "smp: TZ boot address %08x for cores %x: legacy %d, smccc %d\n",
+                 SMP_PEN_PHYS, want, (int)rl, (int)rs);
         uint32_t rb = SMP_NOT_TRIED;
         if (rl && rs) {
             rb = scm_buffered_boot_addr(flags, SMP_PEN_PHYS);
