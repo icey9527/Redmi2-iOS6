@@ -39,28 +39,22 @@ jobs:
             exit 1
           fi
 
-      - name: Install toolchain deps and prebuilt Apple ld64/clang (sbingner)
+      - name: Install toolchain deps and prebuilt Apple ld64 (sbingner)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq curl xz-utils file libtinfo6 libncurses6 zlib1g libxml2 libstdc++6
-          if [ ! -e /lib/x86_64-linux-gnu/libtinfo.so.5 ] && [ -e /lib/x86_64-linux-gnu/libtinfo.so.6 ]; then
-            sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /lib/x86_64-linux-gnu/libtinfo.so.5
-          fi
+          sudo apt-get install -y -qq clang curl xz-utils file zlib1g libxml2 libstdc++6
           curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
           mkdir -p /opt/ios-tc
           tar --lzma -xf /tmp/tc.tar.lzma -C /opt/ios-tc
           rm -f /tmp/tc.tar.lzma
           TC_DIR=$(find /opt/ios-tc -maxdepth 2 -type d -name bin | head -1)
           echo "TC_BIN=$TC_DIR" >> "$GITHUB_ENV"
-          echo "Using $TC_DIR"
-          ldd "$TC_DIR/clang" | grep "not found" || true
-          ldd "$TC_DIR/ld" | grep "not found" || true
-          "$TC_DIR/clang" --version | head -1
+          clang --version | head -1
           "$TC_DIR/ld" -v 2>&1 || true
 
       - name: Build surnia_keybag and surnia_hidd (armv7 Mach-O iOS 6)
         run: |
-          CC="$TC_BIN/clang -arch armv7 -target armv7-apple-ios6.0 -nostdlibinc -ffreestanding -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror -Wno-incompatible-sysroot -Wno-unused-command-line-argument"
+          CC="clang -arch armv7 -target armv7-apple-ios6.0 -nostdlibinc -ffreestanding -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror -Wno-incompatible-sysroot -Wno-unused-command-line-argument"
           mkdir -p out/keybag out/hid dist
           LD="$TC_BIN/ld"
           # Fall back to -iphoneos_version_min 6.0 if ld is older than -platform_version
@@ -110,13 +104,10 @@ jobs:
             exit 1
           fi
 
-      - name: Install build deps + prebuilt Apple ld64/clang (sbingner)
+      - name: Install build deps + prebuilt Apple ld64 (sbingner)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bison flex ninja-build python3-venv python3-pip xz-utils curl patch file libc++-dev libc++abi-dev libtinfo6 libncurses6 zlib1g libxml2 libstdc++6
-          if [ ! -e /lib/x86_64-linux-gnu/libtinfo.so.5 ] && [ -e /lib/x86_64-linux-gnu/libtinfo.so.6 ]; then
-            sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /lib/x86_64-linux-gnu/libtinfo.so.5
-          fi
+          sudo apt-get install -y -qq clang bison flex ninja-build python3-venv python3-pip xz-utils curl patch file libc++-dev libc++abi-dev zlib1g libxml2 libstdc++6
           python3 -m venv out/gpu-venv
           out/gpu-venv/bin/pip install --quiet meson mako PyYAML
           curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
@@ -125,9 +116,7 @@ jobs:
           rm -f /tmp/tc.tar.lzma
           TC_DIR=$(find /opt/ios-tc -maxdepth 2 -type d -name bin | head -1)
           echo "TC_BIN=$TC_DIR" >> "$GITHUB_ENV"
-          ldd "$TC_DIR/clang" | grep "not found" || true
-          ldd "$TC_DIR/ld" | grep "not found" || true
-          "$TC_DIR/clang" --version | head -1
+          clang --version | head -1
           "$TC_DIR/ld" -v 2>&1 || true
           bison --version | head -1
           out/gpu-venv/bin/meson --version
@@ -155,8 +144,8 @@ jobs:
           tc_bin = os.environ["TC_BIN"]
           tc = os.path.join(root, "gpu", "toolchain")
           zig_lib = os.path.join(root, "out", "zig", "current", "lib")
-          # Use sbingner's clang (knows ld64/tbd flags natively) or host clang for compiling
-          compiler = os.path.join(tc_bin, "clang++" if cxx else "clang")
+          # Use Ubuntu's modern clang/clang++ to compile, sbingner's Apple ld64 to link!
+          compiler = "clang++" if cxx else "clang"
           TARGET = "armv7-apple-ios9.0"
           ARCH = ["--target=" + TARGET, "-arch", "armv7", "-mfpu=neon", "-mthumb", "-femulated-tls"]
           if any(a in ("--version", "-v", "-dumpversion") for a in args) and "-c" not in args and "-o" not in args:
