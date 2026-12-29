@@ -155,10 +155,10 @@ jobs:
           res = subprocess.check_output([compiler, "-print-resource-dir"], text=True).strip()
           inc = ["-nostdinc"]
           if cxx:
-              zig_cxx = os.path.join(zig_lib, "libcxx", "include")
-              sys_cxx = "/usr/include/c++/v1"
-              cxx_inc = zig_cxx if os.path.isdir(zig_cxx) else "/usr/lib/llvm-15/include/c++/v1"
-              inc += ["-nostdinc++", "-isystem", os.path.join(tc, "include"), "-isystem", cxx_inc]
+              # Match clang++-15 with its own libc++ headers (/usr/lib/llvm-15/include/c++/v1),
+              # ABI v1 (std::__1), matching iOS 6's libc++.1.dylib.
+              inc += ["-nostdinc++", "-isystem", os.path.join(tc, "include"),
+                      "-isystem", "/usr/lib/llvm-15/include/c++/v1"]
           inc += ["-isystem", os.path.join(res, "include"),
                   "-isystem", os.path.join(zig_lib, "libc", "include", "any-macos-any"),
                   "-isystem", os.path.join(tc, "drm", "include")]
