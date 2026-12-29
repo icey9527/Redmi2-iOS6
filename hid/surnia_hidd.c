@@ -331,8 +331,9 @@ static const struct {
     const char *name;
 } keys[] = {
     { MTS_BTN_POWER, 0x30, "power" },
-    { MTS_BTN_VOLUP, 0x40, "home (volume up)" },
+    { MTS_BTN_VOLUP, 0xe9, "volume up" },
     { MTS_BTN_VOLDN, 0xea, "volume down" },
+    { MTS_BTN_HOME,  0x40, "home" },
 };
 
 static void send_buttons(IOHIDEventSystemClientRef sys, uint8_t before, uint8_t now_b)
