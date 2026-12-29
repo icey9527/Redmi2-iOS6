@@ -43,6 +43,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang curl xz-utils file zlib1g libxml2 libstdc++6
+          curl -sfL -o /tmp/libtinfo5.deb "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.1_amd64.deb"
+          sudo dpkg -i /tmp/libtinfo5.deb
           curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
           mkdir -p /opt/ios-tc
           tar --lzma -xf /tmp/tc.tar.lzma -C /opt/ios-tc
@@ -108,6 +110,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang bison flex ninja-build python3-venv python3-pip xz-utils curl patch file libc++-dev libc++abi-dev zlib1g libxml2 libstdc++6
+          curl -sfL -o /tmp/libtinfo5.deb "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.1_amd64.deb"
+          sudo dpkg -i /tmp/libtinfo5.deb
           python3 -m venv out/gpu-venv
           out/gpu-venv/bin/pip install --quiet meson mako PyYAML
           curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
