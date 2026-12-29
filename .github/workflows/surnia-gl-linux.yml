@@ -1,0 +1,216 @@
+name: surnia-gl-linux
+
+# Cross-compiles armv7 iOS 6 userland (surnia_keybag, surnia_hidd) and
+# SurniaGL (Mesa 25.0.7 freedreno a3xx + GLI engine) on ubuntu-latest using
+# LLVM clang + ld64.lld + Zig Darwin libc headers. Avoids the queued/cancelled
+# macOS runner pools.
+
+on:
+  push:
+    branches: [debug/ios6]
+    paths:
+      - '.github/workflows/surnia-gl-linux.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: surnia-gl-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  userland:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Refuse proprietary inputs
+        run: |
+          if [ -e fw ]; then
+            echo "::error::fw/ is present in the checkout; it must never be committed"
+            exit 1
+          fi
+          if git ls-files | grep -iE '(^|/)fw/|\.(img|ipsw|dmg|hfs)$|(^|/)kernelcache'; then
+            echo "::error::a firmware image is tracked in git; refusing to build"
+            exit 1
+          fi
+
+      - name: Install clang and lld
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+          clang --version | head -1
+          ld64.lld --version | head -1
+
+      - name: Build surnia_keybag and surnia_hidd (armv7 Mach-O iOS 6)
+        run: |
+          CC="clang -arch armv7 -target armv7-apple-ios6.0 -nostdlibinc -ffreestanding -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror -Wno-incompatible-sysroot -Wno-unused-command-line-argument"
+          mkdir -p out/keybag out/hid dist
+          $CC -c keybag/surnia_keybag.c -o out/keybag/surnia_keybag.o
+          ld64.lld -arch armv7 -platform_version ios 6.0 6.0 -e _main \
+            out/keybag/surnia_keybag.o keybag/libSystem.tbd keybag/IOKit.tbd \
+            -o dist/surnia_keybag
+          $CC -c hid/surnia_hidd.c -o out/hid/surnia_hidd.o
+          $CC -c hid/hidcore.c -o out/hid/hidcore.o
+          ld64.lld -arch armv7 -platform_version ios 6.0 6.0 -e _main \
+            out/hid/surnia_hidd.o out/hid/hidcore.o \
+            hid/libSystem.tbd hid/IOKit.tbd hid/CoreFoundation.tbd \
+            -o dist/surnia_hidd
+          file dist/surnia_keybag dist/surnia_hidd
+          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload userland artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: surnia-userland-linux-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  surnia-gl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Refuse proprietary inputs
+        run: |
+          if [ -e fw ]; then
+            echo "::error::fw/ is present in the checkout; it must never be committed"
+            exit 1
+          fi
+          if git ls-files | grep -iE '(^|/)fw/|\.(img|ipsw|dmg|hfs)$|(^|/)kernelcache'; then
+            echo "::error::a firmware image is tracked in git; refusing to build"
+            exit 1
+          fi
+
+      - name: Install build deps (clang, lld, bison, ninja, meson, mako, PyYAML)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld bison flex ninja-build python3-venv python3-pip xz-utils curl patch libc++-dev libc++abi-dev
+          python3 -m venv out/gpu-venv
+          out/gpu-venv/bin/pip install --quiet meson mako PyYAML
+          clang --version | head -1
+          ld64.lld --version | head -1
+          bison --version | head -1
+          out/gpu-venv/bin/meson --version
+
+      - name: Download prebuilt Zig 0.14.0 (Darwin libc headers)
+        run: |
+          ZIG_VER=0.14.0
+          mkdir -p out/zig
+          curl -sfL -o out/zig/zig.tar.xz "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
+          tar -xf out/zig/zig.tar.xz -C out/zig
+          ln -sfn "zig-x86_64-linux-${ZIG_VER}" out/zig/current
+          out/zig/current/zig version
+          ls -d out/zig/current/lib/libc/include/any-macos-any out/zig/current/lib/libcxx/include 2>&1 || true
+
+      - name: Create Linux cross-compiler wrapper for ios6-cc/c++
+        run: |
+          ROOT="$PWD"
+          cat > "$ROOT/out/linux-ios6-cc.py" <<'PY'
+          #!/usr/bin/env python3
+          import os, subprocess, sys
+          prog = os.path.basename(sys.argv[0])
+          cxx = "++" in prog or "cxx" in prog
+          args = sys.argv[1:]
+          root = os.environ["SURNIA_ROOT"]
+          tc = os.path.join(root, "gpu", "toolchain")
+          zig_lib = os.path.join(root, "out", "zig", "current", "lib")
+          compiler = "clang++" if cxx else "clang"
+          TARGET = "armv7-apple-ios9.0"
+          ARCH = ["--target=" + TARGET, "-arch", "armv7", "-mfpu=neon", "-mthumb", "-femulated-tls"]
+          if any(a in ("--version", "-v", "-dumpversion") for a in args) and "-c" not in args and "-o" not in args:
+              sys.exit(subprocess.call([compiler, "--target=" + TARGET, *args]))
+          res = subprocess.check_output([compiler, "-print-resource-dir"], text=True).strip()
+          inc = ["-nostdinc"]
+          if cxx:
+              zig_cxx = os.path.join(zig_lib, "libcxx", "include")
+              sys_cxx = "/usr/include/c++/v1"
+              cxx_inc = zig_cxx if os.path.isdir(zig_cxx) else sys_cxx
+              inc += ["-nostdinc++", "-isystem", os.path.join(tc, "include"), "-isystem", cxx_inc]
+              # Include platform __config_site if using Ubuntu libc++
+              for extra in ("/usr/include/x86_64-linux-gnu/c++/v1", "/usr/include/aarch64-linux-gnu/c++/v1"):
+                  if cxx_inc == sys_cxx and os.path.isdir(extra):
+                      inc += ["-isystem", extra]
+          inc += ["-isystem", os.path.join(res, "include"),
+                  "-isystem", os.path.join(zig_lib, "libc", "include", "any-macos-any"),
+                  "-isystem", os.path.join(tc, "drm", "include")]
+          common = [*ARCH, "-fno-stack-protector", "-Wno-incompatible-sysroot", "-Wno-unused-command-line-argument",
+                    "-Wno-elaborated-enum-base", "-D_LIBCPP_DISABLE_AVAILABILITY"]
+          if any(a in ("-c", "-E", "-S", "-M", "-MM") for a in args):
+              sys.exit(subprocess.call([compiler, *common, *inc, *args]))
+          stubs = os.path.join(tc, "stubs")
+          gpulib = os.path.join(root, "out", "gpu-lib")
+          # Convert -Wl,-platform_version,... / strip macOS-only ld flags, invoke ld64.lld directly via -fuse-ld=lld
+          link = [*common, "-fuse-ld=lld", "-nostdlib", "-L" + stubs, "-L" + gpulib,
+                  "-Wl,-platform_version,ios,6.0,6.0",
+                  os.path.join(stubs, "libSystem.tbd")]
+          compat = os.path.join(gpulib, "libios6compat.a")
+          if os.path.exists(compat):
+              link.append(compat)
+          if cxx:
+              link += [os.path.join(stubs, "libc++.tbd"), os.path.join(stubs, "libc++abi.tbd")]
+          sys.exit(subprocess.call([compiler, *link, *args]))
+          PY
+          chmod +x "$ROOT/out/linux-ios6-cc.py"
+          # Provide shim tools directory with xcrun + ar + strip + shasum
+          mkdir -p "$ROOT/out/bin"
+          cat > "$ROOT/out/bin/xcrun" <<'SH'
+          #!/usr/bin/env bash
+          if [ "${1:-}" = "-f" ]; then
+            case "$2" in
+              ar) command -v llvm-ar ;;
+              strip) command -v llvm-strip ;;
+              *) command -v "$2" ;;
+            esac
+            exit $?
+          fi
+          exec "$@"
+          SH
+          chmod +x "$ROOT/out/bin/xcrun"
+          cat > "$ROOT/out/bin/shasum" <<'SH'
+          #!/usr/bin/env bash
+          if [ "${1:-}" = "-a" ]; then shift 2; fi
+          exec sha256sum "$@"
+          SH
+          chmod +x "$ROOT/out/bin/shasum"
+          cat > "$ROOT/out/bin/brew" <<'SH'
+          #!/usr/bin/env bash
+          echo /usr
+          SH
+          chmod +x "$ROOT/out/bin/brew"
+          # Point ios6-cc and ios6-c++ at our Linux wrapper inside this ephemeral CI workspace
+          rm -f "$ROOT/gpu/toolchain/ios6-cc" "$ROOT/gpu/toolchain/ios6-c++"
+          ln -sf "$ROOT/out/linux-ios6-cc.py" "$ROOT/gpu/toolchain/ios6-cc"
+          ln -sf "$ROOT/out/linux-ios6-cc.py" "$ROOT/gpu/toolchain/ios6-c++"
+
+      - name: Build Mesa 25.0.7 (freedreno a3xx) and SurniaGL
+        env:
+          SURNIA_ROOT: ${{ github.workspace }}
+        run: |
+          export PATH="$PWD/out/bin:$PWD/out/gpu-venv/bin:$PATH"
+          bash gpu/mesa/build.sh
+          bash gpu/gli/build.sh
+          mkdir -p dist-gl
+          cp out/gli/SurniaGL dist-gl/
+          # gputest
+          gpu/toolchain/ios6-cc -O2 -Wall -Wextra -Werror -c gpu/test/gputest.c -o out/gputest.o
+          gpu/toolchain/ios6-cc out/gputest.o gpu/toolchain/stubs/IOKit.tbd gpu/toolchain/stubs/CoreFoundation.tbd -o dist-gl/surnia_gputest
+          file dist-gl/SurniaGL dist-gl/surnia_gputest
+          (cd dist-gl && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          ls -lh dist-gl
+
+      - name: Upload SurniaGL artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: surnia-gl-linux-${{ github.sha }}
+          path: dist-gl/
+          if-no-files-found: error
+          retention-days: 7
