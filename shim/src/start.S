@@ -279,6 +279,8 @@ xnu_jump:
     mcr p15, 0, r1, c8, c7, 0           @ TLBIALL
     dsb
     isb
+    ldr r11, [r4]                       @ readback: entry+0 word (fault dump)
+    ldr r12, [r4, #16]                  @ readback: entry+16 word (svc site)
     bx  r4
 
 /*
