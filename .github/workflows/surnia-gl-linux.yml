@@ -42,7 +42,7 @@ jobs:
       - name: Install toolchain deps and prebuilt Apple ld64/clang (sbingner)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq curl xz-utils file libtinfo6 libncurses6 zlib1g libxml2 libstdc++6
+          sudo apt-get install -y -qq curl xz-utils file libtinfo6 libncurses6 zlib1g libstdc++6
           if [ ! -e /lib/x86_64-linux-gnu/libtinfo.so.5 ] && [ -e /lib/x86_64-linux-gnu/libtinfo.so.6 ]; then
             sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /lib/x86_64-linux-gnu/libtinfo.so.5
           fi
@@ -113,7 +113,7 @@ jobs:
       - name: Install build deps + prebuilt Apple ld64/clang (sbingner)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bison flex ninja-build python3-venv python3-pip xz-utils curl patch file libc++-dev libc++abi-dev libtinfo6 libncurses6 zlib1g libxml2 libstdc++6
+          sudo apt-get install -y -qq bison flex ninja-build python3-venv python3-pip xz-utils curl patch file libc++-dev libc++abi-dev libtinfo6 libncurses6 zlib1g libstdc++6
           if [ ! -e /lib/x86_64-linux-gnu/libtinfo.so.5 ] && [ -e /lib/x86_64-linux-gnu/libtinfo.so.6 ]; then
             sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /lib/x86_64-linux-gnu/libtinfo.so.5
           fi
