@@ -1,0 +1,114 @@
+name: surnia-gl
+
+# Builds the armv7 iOS 6 userland helpers (surnia_keybag, surnia_hidd) and
+# SurniaGL (Mesa 25.0.7 freedreno a3xx + GLI engine) on macos-15-intel.
+# Does not run host NEON tests, so x86_64 macOS works cleanly and avoids
+# the macos-15 (arm64) runner queue.
+
+on:
+  push:
+    branches: [debug/ios6]
+    paths:
+      - '.github/workflows/surnia-gl.yml'
+      - 'hid/**'
+      - 'keybag/**'
+      - 'gpu/**'
+      - 'tools/gligen.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: surnia-gl-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-gl-and-userland:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Refuse proprietary inputs
+        run: |
+          if [ -e fw ]; then
+            echo "::error::fw/ is present in the checkout; it must never be committed"
+            exit 1
+          fi
+          if git ls-files | grep -iE '(^|/)fw/|\.(img|ipsw|dmg|hfs)$|(^|/)kernelcache'; then
+            echo "::error::a firmware image is tracked in git; refusing to build"
+            exit 1
+          fi
+          echo "checkout carries no firmware inputs"
+
+      - name: Select Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$XC" ]; then
+            XC=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          fi
+          test -n "$XC" && test -d "$XC"
+          echo "using $XC"
+          sudo xcode-select -s "$XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          xcodebuild -version
+
+      - name: Build surnia_keybag and surnia_hidd
+        run: |
+          make keybag hidd
+          ls -la out/surnia_keybag out/surnia_hidd
+
+      - name: Install Mesa build dependencies (bison, ninja, meson, mako, PyYAML)
+        run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install bison ninja
+          python3 -m venv out/gpu-venv
+          out/gpu-venv/bin/pip install --quiet meson mako PyYAML
+          out/gpu-venv/bin/meson --version
+          "$(brew --prefix bison)/bin/bison" --version | head -1
+
+      - name: Download prebuilt Zig (Darwin libc headers)
+        run: |
+          ZIG_VER=0.14.0
+          if [ "${{ runner.arch }}" = "X64" ]; then
+            ZIG_ARCH=x86_64
+          else
+            ZIG_ARCH=aarch64
+          fi
+          mkdir -p out/zig
+          curl -sfL -o out/zig/zig.tar.xz "https://ziglang.org/download/${ZIG_VER}/zig-${ZIG_ARCH}-macos-${ZIG_VER}.tar.xz"
+          tar -xf out/zig/zig.tar.xz -C out/zig
+          ln -sfn "zig-${ZIG_ARCH}-macos-${ZIG_VER}" out/zig/current
+          out/zig/current/zig version
+          out/zig/current/zig env | head -10
+
+      - name: Ensure ios6-c++ symlink
+        run: |
+          if [ ! -L gpu/toolchain/ios6-c++ ]; then
+            ln -sf ios6-cc gpu/toolchain/ios6-c++
+          fi
+          chmod +x gpu/toolchain/ios6-cc
+
+      - name: Build Mesa 25.0.7 (freedreno a3xx) and SurniaGL
+        run: |
+          bash gpu/mesa/build.sh
+          bash gpu/gli/build.sh
+          make gputest
+          ls -la out/gli/SurniaGL out/surnia_gputest
+
+      - name: Stage and upload artifacts
+        run: |
+          mkdir -p dist
+          cp out/surnia_keybag out/surnia_hidd out/gli/SurniaGL out/surnia_gputest dist/
+          (cd dist && shasum -a 256 * > SHA256SUMS && cat SHA256SUMS)
+          ls -lh dist
+
+      - name: Upload to GitHub artifacts only
+        uses: actions/upload-artifact@v7
+        with:
+          name: surnia-gl-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
