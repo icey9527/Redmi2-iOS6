@@ -166,18 +166,21 @@ jobs:
                     "-Wno-elaborated-enum-base", "-D_LIBCPP_DISABLE_AVAILABILITY"]
           if any(a in ("-c", "-E", "-S", "-M", "-MM") for a in args):
               sys.exit(subprocess.call([compiler, *common, *inc, *args]))
+          # Also pass *inc when compiling+linking in one invocation (meson probes),
+          # drop -ldl (dlopen lives in libSystem.tbd on Darwin), and put libs after args.
+          fargs = [a for a in args if a != "-ldl"]
           stubs = os.path.join(tc, "stubs")
           gpulib = os.path.join(root, "out", "gpu-lib")
-          link = [*common, "-B" + tc_bin, "-fuse-ld=" + os.path.join(tc_bin, "ld"),
+          link = [*common, *inc, "-B" + tc_bin, "-fuse-ld=" + os.path.join(tc_bin, "ld"),
                   "-nostdlib", "-L" + stubs, "-L" + gpulib,
-                  "-Wl,-platform_version,ios,6.0,6.0",
-                  os.path.join(stubs, "libSystem.tbd")]
+                  "-Wl,-platform_version,ios,6.0,6.0"]
+          tail = [os.path.join(stubs, "libSystem.tbd")]
           compat = os.path.join(gpulib, "libios6compat.a")
           if os.path.exists(compat):
-              link.append(compat)
+              tail.append(compat)
           if cxx:
-              link += [os.path.join(stubs, "libc++.tbd"), os.path.join(stubs, "libc++abi.tbd")]
-          sys.exit(subprocess.call([compiler, *link, *args]))
+              tail += [os.path.join(stubs, "libc++.tbd"), os.path.join(stubs, "libc++abi.tbd")]
+          sys.exit(subprocess.call([compiler, *link, *fargs, *tail]))
           PY
           chmod +x "$ROOT/out/linux-ios6-cc.py"
           mkdir -p "$ROOT/out/bin"
