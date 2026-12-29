@@ -1,0 +1,16 @@
+name: keybag
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build surnia_keybag armv7 iOS6
+        run: |
+          clang -target armv7-apple-ios6.0 -ffreestanding -nostdinc -isystem "$(clang -print-resource-dir)/include" -O2 -fno-stack-protector -c keybag/surnia_keybag.c -o /tmp/surnia_keybag.o
+          ld -arch armv7 -platform_version ios 6.0 6.0 -o surnia_keybag /tmp/surnia_keybag.o keybag/IOKit.tbd keybag/libSystem.tbd -e _main || ld -arch armv7 -ios_version_min 6.0 -o surnia_keybag /tmp/surnia_keybag.o keybag/IOKit.tbd keybag/libSystem.tbd -e _main
+          file surnia_keybag; ls -l surnia_keybag; otool -L surnia_keybag; shasum -a 256 surnia_keybag
+      - uses: actions/upload-artifact@v4
+        with:
+          name: surnia_keybag
+          path: surnia_keybag
