@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   userland:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -42,9 +42,7 @@ jobs:
       - name: Install toolchain deps and prebuilt Apple ld64 (sbingner)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang curl xz-utils file zlib1g libxml2 libstdc++6
-          curl -sfL -o /tmp/libtinfo5.deb "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.1_amd64.deb"
-          sudo dpkg -i /tmp/libtinfo5.deb
+          sudo apt-get install -y -qq clang curl xz-utils file libtinfo5 zlib1g libxml2 libstdc++6
           curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
           mkdir -p /opt/ios-tc
           tar --lzma -xf /tmp/tc.tar.lzma -C /opt/ios-tc
@@ -88,7 +86,7 @@ jobs:
           retention-days: 7
 
   surnia-gl:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -109,9 +107,9 @@ jobs:
       - name: Install build deps + prebuilt Apple ld64 (sbingner)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang bison flex ninja-build python3-venv python3-pip xz-utils curl patch file libc++-dev libc++abi-dev zlib1g libxml2 libstdc++6
-          curl -sfL -o /tmp/libtinfo5.deb "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2ubuntu0.1_amd64.deb"
-          sudo dpkg -i /tmp/libtinfo5.deb
+          sudo apt-get install -y -qq clang-15 bison flex ninja-build python3-venv python3-pip xz-utils curl patch file libc++-15-dev libc++abi-15-dev libtinfo5 zlib1g libxml2 libstdc++6
+          sudo ln -sf /usr/bin/clang-15 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-15 /usr/local/bin/clang++
           python3 -m venv out/gpu-venv
           out/gpu-venv/bin/pip install --quiet meson mako PyYAML
           curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
@@ -159,11 +157,8 @@ jobs:
           if cxx:
               zig_cxx = os.path.join(zig_lib, "libcxx", "include")
               sys_cxx = "/usr/include/c++/v1"
-              cxx_inc = zig_cxx if os.path.isdir(zig_cxx) else sys_cxx
+              cxx_inc = zig_cxx if os.path.isdir(zig_cxx) else "/usr/lib/llvm-15/include/c++/v1"
               inc += ["-nostdinc++", "-isystem", os.path.join(tc, "include"), "-isystem", cxx_inc]
-              for extra in ("/usr/include/x86_64-linux-gnu/c++/v1", "/usr/include/aarch64-linux-gnu/c++/v1"):
-                  if cxx_inc == sys_cxx and os.path.isdir(extra):
-                      inc += ["-isystem", extra]
           inc += ["-isystem", os.path.join(res, "include"),
                   "-isystem", os.path.join(zig_lib, "libc", "include", "any-macos-any"),
                   "-isystem", os.path.join(tc, "drm", "include")]
