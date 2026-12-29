@@ -184,17 +184,28 @@ jobs:
           PY
           chmod +x "$ROOT/out/linux-ios6-cc.py"
           mkdir -p "$ROOT/out/bin"
-          cat > "$ROOT/out/bin/xcrun" <<'SH'
+          cat > "$ROOT/out/bin/ar-darwin" <<'SH'
           #!/usr/bin/env bash
-          if [ "${1:-}" = "-f" ]; then
-            case "$2" in
-              ar) echo "$TC_BIN/ar" ;;
-              strip) echo "$TC_BIN/strip" ;;
-              *) command -v "$2" ;;
+          set -e
+          "$TC_BIN/ar" "$@"
+          for a in "$@"; do
+            case "$a" in
+              *.a) [ -f "$a" ] && "$TC_BIN/ranlib" "$a" ;;
             esac
-            exit $?
+          done
+          SH
+          chmod +x "$ROOT/out/bin/ar-darwin"
+          cat > "$ROOT/out/bin/xcrun" <<SH
+          #!/usr/bin/env bash
+          if [ "\${1:-}" = "-f" ]; then
+            case "\$2" in
+              ar) echo "$ROOT/out/bin/ar-darwin" ;;
+              strip) echo "\$TC_BIN/strip" ;;
+              *) command -v "\$2" ;;
+            esac
+            exit \$?
           fi
-          exec "$@"
+          exec "\$@"
           SH
           chmod +x "$ROOT/out/bin/xcrun"
           cat > "$ROOT/out/bin/shasum" <<'SH'
