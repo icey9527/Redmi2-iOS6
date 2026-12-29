@@ -149,7 +149,7 @@ jobs:
           # Use Ubuntu's modern clang/clang++ to compile, sbingner's Apple ld64 to link!
           compiler = "clang++" if cxx else "clang"
           TARGET = "armv7-apple-ios9.0"
-          ARCH = ["--target=" + TARGET, "-arch", "armv7", "-mfpu=neon", "-mthumb", "-femulated-tls"]
+          ARCH = ["--target=" + TARGET, "-arch", "armv7", "-mfpu=neon", "-mthumb", "-fno-optimize-sibling-calls", "-femulated-tls"]
           if any(a in ("--version", "-v", "-dumpversion") for a in args) and "-c" not in args and "-o" not in args:
               sys.exit(subprocess.call([compiler, "--target=" + TARGET, *args]))
           res = subprocess.check_output([compiler, "-print-resource-dir"], text=True).strip()
@@ -168,7 +168,7 @@ jobs:
               sys.exit(subprocess.call([compiler, *common, *inc, *args]))
           # Also pass *inc when compiling+linking in one invocation (meson probes),
           # drop -ldl (dlopen lives in libSystem.tbd on Darwin), and put libs after args.
-          fargs = [a for a in args if a != "-ldl"]
+          fargs = [a for a in args if a not in ("-ldl", "-lrt")]
           stubs = os.path.join(tc, "stubs")
           gpulib = os.path.join(root, "out", "gpu-lib")
           link = [*common, *inc, "-B" + tc_bin, "-fuse-ld=" + os.path.join(tc_bin, "ld"),
