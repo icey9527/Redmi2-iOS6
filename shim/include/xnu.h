@@ -250,6 +250,15 @@ struct xnu_pm {
 uint32_t xnu_pm_find_l1(const struct xnu_record *r, const uint8_t *mem, uint32_t *entries, uint32_t *count);
 
 /*
+ * Reserved carve-outs (modem/TrustZone) inside the previous kernel's RAM
+ * window: the shim's identity map leaves fully-reserved sections unmapped,
+ * so the post-mortem must never read them (warm-boot Data Abort at
+ * 0x86002001 scanning for the L1). Set from the device tree before
+ * xnu_postmortem; NULL/0 clears. Ranges are copied.
+ */
+void xnu_pm_set_reserved(const struct mem_range *rsv, int n);
+
+/*
  * mem points at physical address r->phys_base (the shim passes the
  * address itself; the host tests pass a buffer). Only [phys_base,
  * phys_base + mem_size) is read.

@@ -12,6 +12,30 @@ static uint32_t align_up(uint32_t v, uint32_t a)
     return (v + a - 1) & ~(a - 1);
 }
 
+/* Reserved carve-outs the post-mortem must not read; see xnu.h. */
+static struct { uint64_t base, size; } pm_rsv[DT_MAX_RSV];
+static int pm_nrsv;
+
+void xnu_pm_set_reserved(const struct mem_range *rsv, int n)
+{
+    pm_nrsv = 0;
+    for (int i = 0; rsv && i < n && pm_nrsv < DT_MAX_RSV; i++)
+        if (rsv[i].size) {
+            pm_rsv[pm_nrsv].base = rsv[i].base;
+            pm_rsv[pm_nrsv].size = rsv[i].size;
+            pm_nrsv++;
+        }
+}
+
+/* 1 if [pa, pa+n) overlaps a reserved carve-out. */
+static int pm_reserved(uint32_t pa, uint32_t n)
+{
+    for (int i = 0; i < pm_nrsv; i++)
+        if ((uint64_t)pa < pm_rsv[i].base + pm_rsv[i].size && pm_rsv[i].base < (uint64_t)pa + n)
+            return 1;
+    return 0;
+}
+
 struct pick {
     const struct macho_image *k;
     uint32_t virt_base, need;
@@ -629,7 +653,7 @@ const char *xnu_step_name(uint32_t step)
 
 static uint32_t rd32(const uint8_t *mem, const struct xnu_record *r, uint32_t pa)
 {
-    return ld_le32(mem + (pa - r->phys_base));
+    return pm_reserved(pa, 4) ? 0 : ld_le32(mem + (pa - r->phys_base));
 }
 
 void xnu_pm_analyze(const struct xnu_record *r, const uint8_t *mem, struct xnu_pm *pm)
@@ -938,10 +962,41 @@ void xnu_pm_scan(const struct xnu_record *r, const uint8_t *mem, const uint8_t *
     const volatile uint32_t *wp = (const volatile uint32_t *)(const void *)mem;
     /* the hole of xnu_plan_hole is not the kernel's (tzlog is TrustZone's) */
     uint32_t hole = r->phys_base < XNU_HOLE && XNU_HOLE - r->phys_base < size ? XNU_HOLE - r->phys_base : size;
+    /* Reserved carve-outs clipped to the window, offsets sorted descending
+     * so the top-down scan can jump over each in O(1). */
+    struct pm_skip { uint32_t lo, hi; } skip[DT_MAX_RSV];
+    int nskip = 0;
+    for (int i = 0; i < pm_nrsv; i++) {
+        uint64_t lo = pm_rsv[i].base, hi = lo + pm_rsv[i].size;
+        if (hi <= r->phys_base || lo >= (uint64_t)r->phys_base + size)
+            continue;
+        skip[nskip].lo = lo <= r->phys_base ? 0 : (uint32_t)(lo - r->phys_base);
+        skip[nskip].hi = hi >= (uint64_t)r->phys_base + size ? size : (uint32_t)(hi - r->phys_base);
+        nskip++;
+    }
+    for (int i = 1; i < nskip; i++) {           /* insertion sort, hi descending */
+        struct pm_skip t = skip[i];
+        int j = i - 1;
+        while (j >= 0 && skip[j].hi < t.hi) {
+            skip[j + 1] = skip[j];
+            j--;
+        }
+        skip[j + 1] = t;
+    }
+    int si = 0;
     for (uint32_t off = size; off >= 4;) {
         off -= 4;
         if (off >= hole && off < hole + (XNU_HOLE_END - XNU_HOLE))
             off = hole - 4u;
+        while (si < nskip && off < skip[si].lo)
+            si++;
+        if (si < nskip && off >= skip[si].lo && off < skip[si].hi) {
+            if (!skip[si].lo)
+                break;
+            off = skip[si].lo & ~3u;    /* loop step lands below the carve-out */
+            si++;
+            continue;
+        }
         if (progress && !(off & 0xFFFFFFu))
             progress(size - off, size);
         uint32_t v = wp[off >> 2];
@@ -950,7 +1005,8 @@ void xnu_pm_scan(const struct xnu_record *r, const uint8_t *mem, const uint8_t *
         uint32_t va = r->virt_base + off;
         if (v == va - 0x34u + XNU_KFRAME_SIZE && off >= 0x34u && s->nframe < XNU_PM_MAXFRAME) {
             uint32_t fo = off - 0x34u;
-            if (fo + XNU_KFRAME_SIZE <= size && is_frame(mem + fo, va - 0x34u)) {
+            if (fo + XNU_KFRAME_SIZE <= size && !pm_reserved(r->phys_base + fo, XNU_KFRAME_SIZE + 0x400) &&
+                is_frame(mem + fo, va - 0x34u)) {
                 uint32_t above = size - fo - XNU_KFRAME_SIZE;
                 read_frame(mem + fo, va - 0x34u, ip, mem + fo + XNU_KFRAME_SIZE, above < 0x400 ? above : 0x400,
                            &s->frame[s->nframe++]);
@@ -960,11 +1016,13 @@ void xnu_pm_scan(const struct xnu_record *r, const uint8_t *mem, const uint8_t *
         uint32_t x = v ^ 0x70707070u;
         if (s->npanic < XNU_PM_MAXPANIC && ((x - 0x01010101u) & ~x & 0x80808080u)) {
             for (uint32_t k = 0; k < 4; k++) {
-                if (!panic_at(mem + off + k, size - off - k) || in_kernel_file(ip, kernel, va + k, mem + off + k))
+                if (pm_reserved(r->phys_base + off + k, 64) ||
+                    !panic_at(mem + off + k, size - off - k) || in_kernel_file(ip, kernel, va + k, mem + off + k))
                     continue;
                 uint32_t n = 0;
                 const uint8_t *t = mem + off + k;
-                while (off + k + n < size && n < 2000 && ((t[n] >= 0x20 && t[n] < 0x7f) || t[n] == '\n' || t[n] == '\t'))
+                while (off + k + n < size && n < 2000 && !pm_reserved(r->phys_base + off + k + n, 1) &&
+                       ((t[n] >= 0x20 && t[n] < 0x7f) || t[n] == '\n' || t[n] == '\t'))
                     n++;
                 s->panic[s->npanic].pa = r->phys_base + off + k;
                 s->panic[s->npanic].len = n;
@@ -1044,7 +1102,8 @@ done:
 
 static int in_kmem(const struct xnu_record *r, uint32_t pa, uint32_t n)
 {
-    return pa >= r->phys_base && pa - r->phys_base <= r->mem_size && r->mem_size - (pa - r->phys_base) >= n;
+    return pa >= r->phys_base && pa - r->phys_base <= r->mem_size && r->mem_size - (pa - r->phys_base) >= n &&
+           !pm_reserved(pa, n);
 }
 
 void xnu_va_walk(const struct xnu_record *r, const uint8_t *mem, uint32_t l1_pa, uint32_t va,
@@ -1093,6 +1152,8 @@ int xnu_pm_read32(const struct xnu_record *r, const uint8_t *mem, uint32_t l1_pa
     if (va & 3u)
         return -1;
     if (va >= r->virt_base && va - r->virt_base < r->mem_size) {
+        if (pm_reserved(r->phys_base + (va - r->virt_base), 4))
+            return -1;
         *out = ld_le32(mem + (va - r->virt_base));
         return 0;
     }

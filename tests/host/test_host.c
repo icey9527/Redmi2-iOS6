@@ -1794,6 +1794,19 @@ static void test_xnu_pm_scan(void)
     /* No kernel file: frames are still found, callers are not classified. */
     xnu_pm_scan(&r, mem, NULL, NULL, 0, &sc, NULL);
     CHECK(sc.nframe == 1 && sc.frame[0].ncaller == 0 && sc.pram_nonzero == 0);
+
+    /* Reserved carve-outs are never read: frame and panic inside one vanish. */
+    {
+        struct mem_range rsv[1] = { { 0xAF100000u + 0x10000, 0x10000, "tz" } };
+        xnu_pm_set_reserved(rsv, 1);
+        xnu_pm_scan(&r, mem, NULL, NULL, 0, &sc, NULL);
+        CHECK(sc.nframe == 0);
+        uint32_t v = 0;
+        CHECK(xnu_pm_read32(&r, mem, 0, 0x80012344, &v) == -1);
+        xnu_pm_set_reserved(NULL, 0);
+        xnu_pm_scan(&r, mem, NULL, NULL, 0, &sc, NULL);
+        CHECK(sc.nframe == 1);
+    }
 }
 
 static void test_xnu_postmortem(void)

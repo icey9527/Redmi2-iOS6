@@ -1251,6 +1251,7 @@ void shim_main(const struct boot_entry *be)
     /* Before anything is loaded over the last kernel's memory. */
     uint32_t pm_head = plog.cur->head;
     show_pon();
+    xnu_pm_set_reserved(dt.rsv, dt.nrsv);   /* carve-outs are unmapped under cached_on */
     cached_on();
     int pm = xnu_postmortem(XREC, have_kernel ? kernel_ent.data : 0, have_kernel ? kernel_ent.size : 0, cfg.peek);
     cached_off();
