@@ -2,8 +2,8 @@ name: surnia-gl-linux
 
 # Cross-compiles armv7 iOS 6 userland (surnia_keybag, surnia_hidd) and
 # SurniaGL (Mesa 25.0.7 freedreno a3xx + GLI engine) on ubuntu-latest using
-# LLVM clang + ld64.lld + Zig Darwin libc headers. Avoids the queued/cancelled
-# macOS runner pools.
+# prebuilt Apple ld64 + libtapi (sbingner/llvm-project toolchain) + Zig Darwin
+# libc headers. Runs immediately with zero macOS runner queue wait.
 
 on:
   push:
@@ -22,7 +22,7 @@ concurrency:
 jobs:
   userland:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -39,24 +39,40 @@ jobs:
             exit 1
           fi
 
-      - name: Install clang and lld
+      - name: Install toolchain deps and prebuilt Apple ld64/clang (sbingner)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld
-          clang --version | head -1
-          ld64.lld --version | head -1
+          sudo apt-get install -y -qq curl xz-utils file libtinfo5 2>/dev/null || sudo apt-get install -y -qq curl xz-utils file
+          curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
+          mkdir -p /opt/ios-tc
+          tar --lzma -xf /tmp/tc.tar.lzma -C /opt/ios-tc
+          rm -f /tmp/tc.tar.lzma
+          TC_DIR=$(find /opt/ios-tc -maxdepth 2 -type d -name bin | head -1)
+          echo "TC_BIN=$TC_DIR" >> "$GITHUB_ENV"
+          echo "Using $TC_DIR"
+          ls "$TC_DIR" | head -30
+          "$TC_DIR/clang" --version | head -1
+          "$TC_DIR/ld" -v 2>&1 || true
 
       - name: Build surnia_keybag and surnia_hidd (armv7 Mach-O iOS 6)
         run: |
-          CC="clang -arch armv7 -target armv7-apple-ios6.0 -nostdlibinc -ffreestanding -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror -Wno-incompatible-sysroot -Wno-unused-command-line-argument"
+          CC="$TC_BIN/clang -arch armv7 -target armv7-apple-ios6.0 -nostdlibinc -ffreestanding -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror -Wno-incompatible-sysroot -Wno-unused-command-line-argument"
           mkdir -p out/keybag out/hid dist
+          LD="$TC_BIN/ld"
+          # Fall back to -iphoneos_version_min 6.0 if ld is older than -platform_version
+          if "$LD" -platform_version ios 6.0 6.0 2>&1 | grep -q "unknown option"; then
+            VER_ARGS="-iphoneos_version_min 6.0"
+          else
+            VER_ARGS="-platform_version ios 6.0 6.0"
+          fi
+          echo "LD flags: $VER_ARGS"
           $CC -c keybag/surnia_keybag.c -o out/keybag/surnia_keybag.o
-          ld64.lld -arch armv7 -platform_version ios 6.0 6.0 -e _main \
+          "$LD" -arch armv7 $VER_ARGS -e _main \
             out/keybag/surnia_keybag.o keybag/libSystem.tbd keybag/IOKit.tbd \
             -o dist/surnia_keybag
           $CC -c hid/surnia_hidd.c -o out/hid/surnia_hidd.o
           $CC -c hid/hidcore.c -o out/hid/hidcore.o
-          ld64.lld -arch armv7 -platform_version ios 6.0 6.0 -e _main \
+          "$LD" -arch armv7 $VER_ARGS -e _main \
             out/hid/surnia_hidd.o out/hid/hidcore.o \
             hid/libSystem.tbd hid/IOKit.tbd hid/CoreFoundation.tbd \
             -o dist/surnia_hidd
@@ -90,14 +106,20 @@ jobs:
             exit 1
           fi
 
-      - name: Install build deps (clang, lld, bison, ninja, meson, mako, PyYAML)
+      - name: Install build deps + prebuilt Apple ld64/clang (sbingner)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld bison flex ninja-build python3-venv python3-pip xz-utils curl patch libc++-dev libc++abi-dev
+          sudo apt-get install -y -qq clang lld bison flex ninja-build python3-venv python3-pip xz-utils curl patch file libc++-dev libc++abi-dev
           python3 -m venv out/gpu-venv
           out/gpu-venv/bin/pip install --quiet meson mako PyYAML
-          clang --version | head -1
-          ld64.lld --version | head -1
+          curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
+          mkdir -p /opt/ios-tc
+          tar --lzma -xf /tmp/tc.tar.lzma -C /opt/ios-tc
+          rm -f /tmp/tc.tar.lzma
+          TC_DIR=$(find /opt/ios-tc -maxdepth 2 -type d -name bin | head -1)
+          echo "TC_BIN=$TC_DIR" >> "$GITHUB_ENV"
+          "$TC_DIR/clang" --version | head -1
+          "$TC_DIR/ld" -v 2>&1 || true
           bison --version | head -1
           out/gpu-venv/bin/meson --version
 
@@ -105,9 +127,9 @@ jobs:
         run: |
           ZIG_VER=0.14.0
           mkdir -p out/zig
-          curl -sfL -o out/zig/zig.tar.xz "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"
+          curl -sfL -o out/zig/zig.tar.xz "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
           tar -xf out/zig/zig.tar.xz -C out/zig
-          ln -sfn "zig-x86_64-linux-${ZIG_VER}" out/zig/current
+          ln -sfn "zig-linux-x86_64-${ZIG_VER}" out/zig/current
           out/zig/current/zig version
           ls -d out/zig/current/lib/libc/include/any-macos-any out/zig/current/lib/libcxx/include 2>&1 || true
 
@@ -121,9 +143,11 @@ jobs:
           cxx = "++" in prog or "cxx" in prog
           args = sys.argv[1:]
           root = os.environ["SURNIA_ROOT"]
+          tc_bin = os.environ["TC_BIN"]
           tc = os.path.join(root, "gpu", "toolchain")
           zig_lib = os.path.join(root, "out", "zig", "current", "lib")
-          compiler = "clang++" if cxx else "clang"
+          # Use sbingner's clang (knows ld64/tbd flags natively) or host clang for compiling
+          compiler = os.path.join(tc_bin, "clang++" if cxx else "clang")
           TARGET = "armv7-apple-ios9.0"
           ARCH = ["--target=" + TARGET, "-arch", "armv7", "-mfpu=neon", "-mthumb", "-femulated-tls"]
           if any(a in ("--version", "-v", "-dumpversion") for a in args) and "-c" not in args and "-o" not in args:
@@ -135,7 +159,6 @@ jobs:
               sys_cxx = "/usr/include/c++/v1"
               cxx_inc = zig_cxx if os.path.isdir(zig_cxx) else sys_cxx
               inc += ["-nostdinc++", "-isystem", os.path.join(tc, "include"), "-isystem", cxx_inc]
-              # Include platform __config_site if using Ubuntu libc++
               for extra in ("/usr/include/x86_64-linux-gnu/c++/v1", "/usr/include/aarch64-linux-gnu/c++/v1"):
                   if cxx_inc == sys_cxx and os.path.isdir(extra):
                       inc += ["-isystem", extra]
@@ -148,8 +171,8 @@ jobs:
               sys.exit(subprocess.call([compiler, *common, *inc, *args]))
           stubs = os.path.join(tc, "stubs")
           gpulib = os.path.join(root, "out", "gpu-lib")
-          # Convert -Wl,-platform_version,... / strip macOS-only ld flags, invoke ld64.lld directly via -fuse-ld=lld
-          link = [*common, "-fuse-ld=lld", "-nostdlib", "-L" + stubs, "-L" + gpulib,
+          link = [*common, "-B" + tc_bin, "-fuse-ld=" + os.path.join(tc_bin, "ld"),
+                  "-nostdlib", "-L" + stubs, "-L" + gpulib,
                   "-Wl,-platform_version,ios,6.0,6.0",
                   os.path.join(stubs, "libSystem.tbd")]
           compat = os.path.join(gpulib, "libios6compat.a")
@@ -160,14 +183,13 @@ jobs:
           sys.exit(subprocess.call([compiler, *link, *args]))
           PY
           chmod +x "$ROOT/out/linux-ios6-cc.py"
-          # Provide shim tools directory with xcrun + ar + strip + shasum
           mkdir -p "$ROOT/out/bin"
           cat > "$ROOT/out/bin/xcrun" <<'SH'
           #!/usr/bin/env bash
           if [ "${1:-}" = "-f" ]; then
             case "$2" in
-              ar) command -v llvm-ar ;;
-              strip) command -v llvm-strip ;;
+              ar) echo "$TC_BIN/ar" ;;
+              strip) echo "$TC_BIN/strip" ;;
               *) command -v "$2" ;;
             esac
             exit $?
@@ -186,7 +208,6 @@ jobs:
           echo /usr
           SH
           chmod +x "$ROOT/out/bin/brew"
-          # Point ios6-cc and ios6-c++ at our Linux wrapper inside this ephemeral CI workspace
           rm -f "$ROOT/gpu/toolchain/ios6-cc" "$ROOT/gpu/toolchain/ios6-c++"
           ln -sf "$ROOT/out/linux-ios6-cc.py" "$ROOT/gpu/toolchain/ios6-cc"
           ln -sf "$ROOT/out/linux-ios6-cc.py" "$ROOT/gpu/toolchain/ios6-c++"
@@ -200,7 +221,6 @@ jobs:
           bash gpu/gli/build.sh
           mkdir -p dist-gl
           cp out/gli/SurniaGL dist-gl/
-          # gputest
           gpu/toolchain/ios6-cc -O2 -Wall -Wextra -Werror -c gpu/test/gputest.c -o out/gputest.o
           gpu/toolchain/ios6-cc out/gputest.o gpu/toolchain/stubs/IOKit.tbd gpu/toolchain/stubs/CoreFoundation.tbd -o dist-gl/surnia_gputest
           file dist-gl/SurniaGL dist-gl/surnia_gputest
