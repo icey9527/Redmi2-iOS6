@@ -27,6 +27,7 @@ static void wc_log(const char *what, int rc)
 {
     char b[96];
     snprintf(b, sizeof b, "WCNSS: %s: %d\n", what, rc);
+    IOLog("%s", b);
     gpu_ramlog(b);
 }
 
@@ -46,28 +47,53 @@ static void wc_ring(void)
     msm_writel(WCN_IPC_SMD, APCS_IPC);
 }
 
-static uint32_t wc_smc(uint32_t fn, uint32_t info, uint32_t a, uint32_t *out)
+/* Legacy buffered SCM (TZ.BF.2.2 verified: init_leg=0 resp=1, mem_setup=0:1):
+ * SCM_SVC_PIL = 2, cmd = 5 (PAS_AUTH_AND_RESET), arg = WCN_PAS_ID. */
+static uint32_t wc_auth_and_reset(uint32_t pas_id, uint32_t *out_r0, uint32_t *out_resp, uint32_t *out_val)
 {
-    register uint32_t r0 __asm__("r0") = fn;
-    register uint32_t r1 __asm__("r1") = info;
-    register uint32_t r2 __asm__("r2") = a;
-    register uint32_t r3 __asm__("r3") = 0;
-    register uint32_t r4 __asm__("r4") = 0;
-    register uint32_t r5 __asm__("r5") = 0;
-    register uint32_t r6 __asm__("r6") = 0;
-    for (int t = 0; t < 1000; t++) {
-        __asm__ volatile(".arch_extension sec\n\tsmc #0"
-                         : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6)
-                         :: "ip", "lr", "memory", "cc");
-        if (r0 != 1u)               /* 1: interrupted; call again with the session in r6 */
+    uint32_t phys = 0;
+    volatile uint32_t *blk = (volatile uint32_t *)IOMallocContiguous(4096u, 4096u, &phys);
+    if (!blk || !phys)
+        return 0xffffffffu;
+    volatile uint32_t *ctx = blk + 16;          /* separate cache line */
+    uint32_t ctx_phys = phys + 64u;
+    blk[0] = 36u;                               /* hdr 16 + arg 4 + resp 16 */
+    blk[1] = 16u;                               /* req buf_offset */
+    blk[2] = 20u;                               /* resp_hdr_offset */
+    blk[3] = (2u << 10) | 5u;                   /* SCM_SVC_PIL << 10 | AUTH_AND_RESET */
+    blk[4] = pas_id;
+    blk[5] = 16u;                               /* resp len */
+    blk[6] = 12u;                               /* resp buf_offset */
+    blk[7] = 0u;                                /* is_complete */
+    blk[8] = 0u;                                /* return value */
+    *ctx = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    flush_dcache((uint32_t)(uintptr_t)blk, 128u, 0);
+    uint32_t r = 0;
+    for (int t = 0; t < 100; t++) {
+        register uint32_t r0 __asm__("r0") = 1u;
+        register uint32_t r1 __asm__("r1") = ctx_phys;
+        register uint32_t r2 __asm__("r2") = phys;
+        __asm__ volatile(".arch_extension sec\n\tdsb sy\n\tsmc #0"
+                         : "+r"(r0), "+r"(r1), "+r"(r2)
+                         :: "r3", "ip", "lr", "memory", "cc");
+        r = r0;
+        if (r != 1u)
             break;
-        r0 = fn;
-        r1 = info;
-        r2 = a;
-        r3 = r4 = r5 = 0;
     }
-    *out = r1;
-    return r0;
+    *out_r0 = r;
+    if (!r) {
+        for (int i = 0; i < 10000; i++) {       /* wait up to ~1 s for TZ auth + reset */
+            flush_dcache((uint32_t)(uintptr_t)blk, 64u, 0);
+            if (blk[7])
+                break;
+            IODelay(100);
+        }
+    }
+    *out_resp = blk[7];
+    *out_val = blk[8];
+    IOFreeContiguous((void *)blk, 4096u);
+    return r ? r : (*out_resp ? *out_val : 0xffffff92u);
 }
 
 static int wc_supply(uint32_t type, uint32_t id, uint32_t uv, uint32_t ma)
@@ -233,10 +259,10 @@ static int wc_go(void)
         return rc;
     }
     gpu_ramlog("WCNSS: radio reset; calling TrustZone\n");
-    uint32_t r1 = 0, r0 = wc_smc(0x02000205u, 1, WCN_PAS_ID, &r1);
-    snprintf(l, sizeof l, "WCNSS: auth_and_reset %x, result %x\n", r0, r1);
-    gpu_ramlog(l);
-    if (r0 || r1)
+    uint32_t r0 = 0, resp = 0, val = 0;
+    uint32_t ar = wc_auth_and_reset(WCN_PAS_ID, &r0, &resp, &val);
+    IOLog("WCNSS: auth_leg r0=%x done=%x val=%x ret=%x\n", r0, resp, val, ar);
+    if (ar)
         return -2;
     struct smd_chan c;
     for (int t = 0; (rc = wcn_find(&b, "WCNSS_CTRL", &c)); t++) {
@@ -256,7 +282,11 @@ static int wc_go(void)
         IOSleep(100);
     }
     wc_channels(&b);
-    static uint8_t m[WCN_NV_PKT_MAX];
+    uint8_t *m = (uint8_t *)IOMalloc(WCN_NV_PKT_MAX);
+    if (!m) {
+        wc_log("no memory for WCNSS_CTRL buffer", -1);
+        return -1;
+    }
     if ((rc = smd_open(&b, &c, 3000)) || (rc = wcn_send(&b, &c, m, wcn_version_req(m), 100))) {
         wc_log("WCNSS_CTRL did not open", rc);
         return rc;
@@ -268,6 +298,7 @@ static int wc_go(void)
     }
     snprintf(l, sizeof l, "WCNSS: RUNNING, firmware version %u.%u %u.%u\n", e.version[0], e.version[1], e.version[2],
              e.version[3]);
+    IOLog("%s", l);
     gpu_ramlog(l);
 
     /* The calibration file. Its first word is a bitmap the stock driver does

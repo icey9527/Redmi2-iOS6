@@ -11,9 +11,10 @@
 
 #include <stdint.h>
 
-/* The stock device tree of board 0x46/0x8300. */
-#define WCN_MEM_BASE    0x8bd00000u   /* peripheral_mem */
-#define WCN_MEM_SIZE    0x00600000u
+/* Redmi 2 (WT88047) WCNSS.MDT ELF phdrs verified from modem.img:
+ *   0x8b600000 .. 0x8bc01000 (0x601000 B). Kernel starts at 0x8c500000, pstore at 0x8c400000. */
+#define WCN_MEM_BASE    0x8b600000u   /* WT88047 WCNSS physical base */
+#define WCN_MEM_SIZE    0x00700000u   /* 7 MiB (covers 0x8b600000..0x8bcfffff) */
 #define WCN_PAS_ID      6u            /* qcom,pas-id */
 #ifndef WCN_SMD_EDGE          /* the modem's build has its own (kext/msmio) */
 #define WCN_SMD_EDGE    6u
@@ -28,9 +29,8 @@
 #define WCN_STAGED        0xbfffffb0u   /* SMP_MBOX_PHYS + 0xb0 */
 #define WCN_STAGED_MAGIC  0x314e4357u   /* "WCN1" */
 
-/* The calibration file, from the shim: behind the firmware's 0x5e0000 bytes, in
- * the same reserved 6 MB. Word 0: its length; then the bytes. */
-#define WCN_NV            0x8c2e0000u
+/* The calibration file, from the shim: safely above seg1 (0x8bc01000) and below pstore (0x8c400000). */
+#define WCN_NV            0x8bc20000u
 #define WCN_NV_MAX        0x8000u
 /* A network to join, in a test image only (payload file wcnss.net): 72 bytes,
  * WCN_NET_MAGIC, the name's length (a word), the name (32), its PMK (32).

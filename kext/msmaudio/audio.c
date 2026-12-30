@@ -98,6 +98,8 @@ struct msmaudio {
     uint32_t written;           /* the most ring samples the HAL had overwritten (marker gone) in a scan */
     int hw;                     /* this device drives the speaker (the Codec, once hw_init succeeded) */
     uint32_t erased;            /* ring byte offset the eraser has reached */
+    uint32_t dry;               /* total DMA underrun/error flags observed */
+    volatile int32_t clock_alive; /* prevents overlapping RT clock_threads on rapid key-clicks */
 };
 
 /* The status block's first 16 bytes, as AppleARMDMAAudioDevice writes them. */
@@ -139,7 +141,7 @@ static struct zero_ts *status_block(struct msmaudio *d)
 /* Does the HAL put sound in the output ring? The kernel only reads it
  * (never writes while IO runs), so invalidating its cached view first is
  * safe and shows what is in RAM, which is what the DMA plays. */
-static void scan_ring(struct msmaudio *d)
+__attribute__((unused)) static void scan_ring(struct msmaudio *d)
 {
     volatile int16_t *ring = d->ring_wc;
     if (!ring)
@@ -230,17 +232,34 @@ static void clock_thread(void *arg, int wait_result)
     uint64_t line_bytes = total, line_t = last_t, tick_t = last_t;
     while (ts && d->gen == gen) {
         ++tick;
-        dry += d->hw && hw_dry();
+        uint32_t dnow = d->hw ? (uint32_t)hw_dry() : 0u;
+        dry += dnow;
+        d->dry += dnow;
 #ifdef SNDREC
         rec_round(d, gen);
 #endif
-        if (d->hw)
+        if (d->hw) {
             erase_behind(d);
+            /* On 825 MB WT88047 (cached RAM ring), flush only the next 8 KB ahead of DMA
+             * (~43 ms window, 8x faster than flushing all 64 KB every 20 ms tick!). */
+            if (d->ring_phys != SOUND_RING_PHYS && d->ring_va) {
+                int32_t dp = hw_position();
+                if (dp >= 0 && (uint32_t)dp < RING_BYTES) {
+                    uint32_t start = (uint32_t)dp & ~63u;
+                    uint32_t n1 = RING_BYTES - start;
+                    if (n1 > 8192u) n1 = 8192u;
+                    flush_dcache((uint32_t)(uintptr_t)d->ring_va + start, n1, 0);
+                    if (n1 < 8192u)
+                        flush_dcache((uint32_t)(uintptr_t)d->ring_va, 8192u - n1, 0);
+                } else {
+                    flush_dcache((uint32_t)(uintptr_t)d->ring_va, RING_BYTES, 0);
+                }
+            }
+        }
 #ifdef SNDREC
         rec_sums(d);
 #endif
-        if (tick % 5 == 0)      /* every 100 ms, after the eraser */
-            scan_ring(d);
+        /* Cloud A/B #4: disable scan_ring() (4096 uncached WC reads/100ms on single core) */
         uint64_t now = mach_absolute_time(), ns_tick;
         absolutetime_to_nanoseconds(now - tick_t, &ns_tick);
         tick_t = now;
@@ -250,6 +269,14 @@ static void clock_thread(void *arg, int wait_result)
             int32_t pos = hw_position();
             if (pos >= 0 && (uint32_t)pos < RING_BYTES) {
                 uint32_t delta = ((uint32_t)pos + RING_BYTES - (uint32_t)last_pos) % RING_BYTES;
+                /* Position glitch guard: re-read once if DMA jumped > 3/4 ring backward in 20ms */
+                if (delta > (RING_BYTES * 3u) / 4u) {
+                    int32_t pos2 = hw_position();
+                    if (pos2 >= 0 && (uint32_t)pos2 < RING_BYTES) {
+                        pos = pos2;
+                        delta = ((uint32_t)pos + RING_BYTES - (uint32_t)last_pos) % RING_BYTES;
+                    }
+                }
                 uint64_t expect = (now - last_t) * RING_BYTES / d->period;   /* nominal bytes */
                 while (expect > (uint64_t)delta + RING_BYTES / 2)
                     delta += RING_BYTES;
@@ -296,6 +323,7 @@ static void clock_thread(void *arg, int wait_result)
         absolutetime_to_nanoseconds(mach_absolute_time() - s0, &ns_slept);
         slept_us = (uint32_t)(ns_slept / 1000u);
     }
+    __sync_sub_and_fetch(&d->clock_alive, 1);
     os_release(d);
     thread_terminate(current_thread());
 }
@@ -311,9 +339,14 @@ static IOReturn ma_start_io(struct msmaudio *d)
     if (rc || !ts)
         return rc ? rc : kIOReturnNoMemory;
     d->gen++;
+    /* Wait briefly if a previous RT clock_thread is finishing its 20 ms tick (rapid key-clicks!). */
+    for (int w = 0; w < 5 && d->clock_alive > 0; w++)
+        IOSleep(10);
     if (d->ring_wc) {
         for (uint32_t i = 0; i < RING_FRAMES * CHANNELS; i++)
             ((volatile int16_t *)d->ring_wc)[i] = RING_MARKER;
+        if (d->ring_phys != SOUND_RING_PHYS && d->ring_va)
+            flush_dcache((uint32_t)(uintptr_t)d->ring_va, RING_BYTES, 0);
     }
     d->erased = 0;
     d->min_lead = ~0u;
@@ -327,20 +360,17 @@ static IOReturn ma_start_io(struct msmaudio *d)
     ts->host_time = d->t0;
     void *th;
     os_retain(d);
+    __sync_add_and_fetch(&d->clock_alive, 1);
     if (kernel_thread_start(clock_thread, d, &th) == 0) {
-        /* Real time, so the eraser runs even when a real-time HAL thread
-         * hogs the one CPU (the suspected cause of the H1f/H1i freezes):
-         * every 20 ms, 2 ms of work, done within 10 ms. */
         uint64_t per, comp, cons;
         nanoseconds_to_absolutetime(20000000ull, &per);
         nanoseconds_to_absolutetime(2000000ull, &comp);
         nanoseconds_to_absolutetime(10000000ull, &cons);
         uint32_t tc[4] = { (uint32_t)per, (uint32_t)comp, (uint32_t)cons, 1 };
-        int prc = thread_policy_set(th, 2, tc, 4);
-        if (prc)
-            IOLog("MSMAudio %s: real-time policy failed (%d)\n", d->uid, prc);
+        thread_policy_set(th, 2, tc, 4);
         thread_deallocate(th);
     } else {
+        __sync_sub_and_fetch(&d->clock_alive, 1);
         os_release(d);
         return kIOReturnNoResources;
     }
@@ -354,6 +384,20 @@ static IOReturn ma_stop_io(struct msmaudio *d)
         if (mic_hook)
             mic_hook(0);
         hw_stop();
+    }
+    /* Cloud A/B #1: clear ring buffer on stop IO so stale audio never replays as echo/snow */
+    if (d->ring_wc) {
+        for (uint32_t i = 0; i < RING_FRAMES * CHANNELS; i++)
+            ((volatile int16_t *)d->ring_wc)[i] = RING_MARKER;
+        if (d->ring_phys != SOUND_RING_PHYS && d->ring_va)
+            flush_dcache((uint32_t)(uintptr_t)d->ring_va, RING_BYTES, 0);
+        d->erased = 0;
+    }
+    /* Avoid IOLog inside stop IO (20 ms console draw per key-click sound!). */
+    {
+        char sb[96];
+        snprintf(sb, sizeof sb, "MSMAudio %s: stop IO wraps=%u dry=%u peak=%u\n", d->uid, d->wraps, d->dry, d->peak);
+        gpu_ramlog(sb);
     }
     note(d, "stop IO", d->peak, d->loud_scans);
     return ((IOReturn(*)(void *))VT_SLOTS(IOAudio2Device_vtable)[VT_A2_STOP_IO])(d);
@@ -421,6 +465,7 @@ static IOReturn ma_stream_memory(struct msmaudio *d, uint32_t stream, IOOptionBi
 /* The loudest the outputs get. Stock Android plays at 0 dB with the same amplifier settings;
  * 3 dB are kept back because its DSP's speaker protection is missing here. It was -18 dB
  * until 2026-12-23, a limit from the first runs' test tones, and too quiet. */
+/* Restored normal volume (-3 dB) after -18 dB A/B proved snow is digital/DMA, not amp clipping */
 #define GAIN_CAP_DB (-3)
 
 static struct msmaudio *codec;          /* the Codec device once it drives the speaker */
@@ -756,14 +801,14 @@ static int publish(struct msmaudio *d)
 static void status_thread(void *arg, int wait_result)
 {
     struct msmaudio *d = arg;
-    static const unsigned at[] = { 30, 90, 180, 300, 420, 600 };
+    static const unsigned at[] = { 15, 30, 60, 120, 240, 480 };
     unsigned t = 0;
     for (unsigned i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
         IOSleep((at[i] - t) * 1000);
         t = at[i];
-        IOLog("MSMAudio %s: %us: %u calls, %u IO starts, %u ring wraps, running %u, DMA at %d, peak %u in %u scans, "
-              "%u of %u samples written\n", d->uid, t, d->ncalls, d->nstarts, d->wraps, d->base[0x54 - sizeof(vfn *)] & 1,
-              d->hw ? hw_position() : -1, d->peak, d->loud_scans, d->written, RING_FRAMES * CHANNELS);
+        IOLog("MSMAudio %s: %us: %u calls, %u IO starts, %u wraps, run %u, DMA %d, peak %u, lead %u..%u, dry %u\n",
+              d->uid, t, d->ncalls, d->nstarts, d->wraps, d->base[0x54 - sizeof(vfn *)] & 1,
+              d->hw ? hw_position() : -1, d->peak, d->min_lead == ~0u ? 0 : d->min_lead, d->max_lead, d->dry);
         if (!IORegistryEntry_getProperty(d, "msm-voice")) {
             hw_report(d->ring_phys, d->ring_len);
             log_gain(d);
@@ -797,6 +842,7 @@ static void ring_check(const char *what, int16_t *va, uint32_t phys)
     __asm__ volatile("dsb sy" ::: "memory");
     char b[120];
     snprintf(b, sizeof b, "SOUND: %s at %08x: %u of %u words not in RAM yet\n", what, phys, stale, RING_BYTES / 4);
+    IOLog("%s", b);
     gpu_ramlog(b);
 }
 
@@ -832,6 +878,22 @@ static void hw_thread(void *arg, int wait_result)
     }
     IOLog("MSMAudio %s: speaker %s, uncached ring view %08x\n", d->uid, d->hw ? "ready" : "not available (silent device)",
           (uint32_t)d->ring_wc);
+    {
+        extern void wt88047_bat_start(void *provider);
+        extern void wt88047_rtc_start(void *provider);
+        extern void wt88047_wlan_id(void *provider);
+        extern void wt88047_aw2013_init(void);
+        static int wt_started;
+        if (!wt_started) {
+            wt_started = 1;
+#ifndef WIFI
+            wt88047_wlan_id(d); /* wlanos.c creates real wlan if WIFI=1 */
+#endif
+            wt88047_rtc_start(d);
+            wt88047_bat_start(d);
+            wt88047_aw2013_init();
+        }
+    }
     os_release(d);
     thread_terminate(current_thread());
 }

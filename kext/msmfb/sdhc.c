@@ -245,10 +245,14 @@ static int sd_ldo_on(struct sdhc *h, uint16_t base, const char *name, uint32_t w
 
 static int sd_card_present(void)
 {
-    /* GPIO 25: function gpio, input, pull-up (stock DT cd_on); low = card in. */
+    /* WT88047: boot/Android leaves gpio38 cfg=0x1 io=0x1 with card IN; always probe slot 2. */
+    uint32_t cfg_before = msm_readl(TLMM_GPIO_CFG(SURNIA_SD_CD_GPIO));
     msm_writel(0x3u, TLMM_GPIO_CFG(SURNIA_SD_CD_GPIO));
     IODelay(100);
-    return !(msm_readl(TLMM_GPIO_IN_OUT(SURNIA_SD_CD_GPIO)) & 1u);
+    uint32_t io = msm_readl(TLMM_GPIO_IN_OUT(SURNIA_SD_CD_GPIO));
+    IOLog("msmsd2: cd gpio%u cfg=%08x->00000003 io=%08x (forcing probe)\n",
+          SURNIA_SD_CD_GPIO, cfg_before, io);
+    return 1;
 }
 
 /* ---- commands ---- */
@@ -565,18 +569,24 @@ int sdhc_init(struct sdhc *h, int slot)
 
     if (slot == SDHC_SLOT_SD) {
         if (!sd_card_present()) {
-            LOG(h, "no card in the microSD slot");
+            LOG(h, "no card in the microSD slot (gpio%u)", SURNIA_SD_CD_GPIO);
             return -1;
         }
         sd_power_cycle();
         if (sd_ldo_on(h, PM8916_L11_BASE, "L11 (card)", 2950000u) ||
-            sd_ldo_on(h, PM8916_L12_BASE, "L12 (I/O)", 2950000u))
+            sd_ldo_on(h, PM8916_L12_BASE, "L12 (I/O)", 2950000u)) {
+            LOG(h, "FAIL: ldo_on");
             return -1;
+        }
     }
-    if (controller_init(h))
+    if (controller_init(h)) {
+        LOG(h, "FAIL: controller_init");
         return -1;
-    if (sd_init(h))
+    }
+    if (sd_init(h)) {
+        LOG(h, "FAIL: sd_init");
         return -1;
+    }
     if (!h->sectors) {
         LOG(h, "card reports no capacity");
         return -1;

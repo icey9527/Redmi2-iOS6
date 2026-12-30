@@ -507,22 +507,40 @@ static void plan_root(void)
         root_size = 0;
         return;
     }
-    root_split.lo_base = (uint32_t)f.base[lo];
-    root_split.lo_end = (uint32_t)(f.base[lo] + f.size[lo]);
-    root_split.hi_base = (uint32_t)f.base[hi];
-    root_split.hi_end = (uint32_t)(f.base[hi] + f.size[hi]);
-    uint32_t pram = (root_split.hi_end & ~(XNU_SECTION - 1)) - XNU_PRAM_SIZE;
+    uint32_t hi_base = (uint32_t)f.base[hi];
+    uint32_t hi_end = (uint32_t)(f.base[hi] + f.size[hi]);
+    uint32_t pram = (hi_end & ~(XNU_SECTION - 1)) - XNU_PRAM_SIZE;
     /* The parts lie in order in the download buffer: [src, src_end) holds them all. */
     uint32_t src = (uint32_t)(uintptr_t)root_part[0].data;
     uint32_t src_end = (uint32_t)(uintptr_t)root_part[root_nparts - 1].data + root_part[root_nparts - 1].size;
     root_dst = (pram - root_size) & ~0xFFFu;
-    if (root_size > pram - root_split.hi_base ||
-        root_dst < root_split.hi_base + XNU_PAGE + XNU_TABLES_SIZE ||
+    if (root_size > pram - hi_base ||
+        root_dst < hi_base + XNU_PAGE + XNU_TABLES_SIZE ||
         (src < pram && root_dst < src_end)) {
         klog(CON_BAD, "root: %uM LZMA does not fit under %08x\n", root_size >> 20, pram);
         root_size = 0;
         return;
     }
+    /* Prefer a single contiguous carve-out-free high range when kernel+root+headroom fit in it. */
+    uint32_t root_usize = (root_nparts && root_part[0].size >= PAYLOAD_LZMA_HDR)
+                              ? ld_le32(root_part[0].data + 8)
+                              : 0;
+    uint32_t lo_sz = (uint32_t)f.size[lo];
+    if (root_usize && lo_sz >= 0x01000000u &&
+        (uint64_t)(hi_base & ~(XNU_SECTION - 1)) + root_usize + 0x02400000ull <= root_dst) {
+        root_split.lo_base = hi_base;
+        root_split.lo_end = hi_end;
+        root_split.hi_base = hi_base;
+        root_split.hi_end = hi_end;
+        memmap_add_busy(&mm, hi_base, hi_end - hi_base, "xnu-hi");
+        klog(CON_NORMAL, "root: single hi %08x-%08x (LZMA @%08x, lo buf %08x+%uM)\n",
+             hi_base, hi_end, root_dst, (uint32_t)f.base[lo], lo_sz >> 20);
+        return;
+    }
+    root_split.lo_base = (uint32_t)f.base[lo];
+    root_split.lo_end = (uint32_t)(f.base[lo] + f.size[lo]);
+    root_split.hi_base = hi_base;
+    root_split.hi_end = hi_end;
     memmap_add_busy(&mm, root_split.lo_base, root_split.lo_end - root_split.lo_base, "xnu-low");
     memmap_add_busy(&mm, root_dst, pram - root_dst, "root-lzma");
     klog(CON_NORMAL, "root: kernel %08x-%08x + %08x-%08x\n", root_split.lo_base, root_split.lo_end,
@@ -926,6 +944,7 @@ static void boot_xnu(void)
         buzz(3, 400);
         return;
     }
+    st.dtp.serialno = dt.serialno;
     st.dtp.unique_id = xnu_unique_id(dt.serialno);
     if (st.dtp.unique_id)
         klog(CON_DIM, "unique-chip-id %08x%08x (from the serial)\n", (uint32_t)(st.dtp.unique_id >> 32),

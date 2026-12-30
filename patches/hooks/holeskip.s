@@ -18,8 +18,8 @@
     .text
 .equ AVAIL_START, 0x80328ed8
 .equ AVAIL_END,   0x80328e90
-.equ HOLE,        0xaeff1000
-.equ HOLE_END,    0xaf080000
+.equ HOLE,        0x86000000
+.equ HOLE_END,    0x8c500000
     .global _start
     .thumb_func
 _start:
@@ -29,13 +29,15 @@ next_page:
     movw    r2, #:lower16:AVAIL_START
     movt    r2, #:upper16:AVAIL_START
     ldr     r3, [r2]
-    movw    r1, #:lower16:HOLE
+    movs    r1, #0
     movt    r1, #:upper16:HOLE
-    subs    r1, r3, r1
-    cmp     r1, #(HOLE_END - HOLE)
+    cmp     r3, r1
+    blo     1f
+    movs    r1, #0
+    movt    r1, #:upper16:HOLE_END
+    cmp     r3, r1
     bhs     1f
-    movs    r3, #0
-    movt    r3, #:upper16:HOLE_END
+    mov     r3, r1
 1:  movw    r1, #:lower16:AVAIL_END
     movt    r1, #:upper16:AVAIL_END
     ldr     r1, [r1]

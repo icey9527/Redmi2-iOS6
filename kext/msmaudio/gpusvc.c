@@ -43,8 +43,10 @@
  * The kernel would map it as device memory, 14 to 40 times slower; the hook
  * patches/hooks/poolmap.s makes it write-combined, in here and in programs.
  */
+#if 0
 #define UNUSED_PHYS 0x90000000u
 static const uint32_t UNUSED_MB_TRY[] = { 256, 192, 128, 96 };
+#endif
 
 /* Fallback, RAM taken from iOS for good: 64 MB holds a few full-screen render
  * targets (640x1136x4 = 2.8 MB each), textures and command buffers. */
@@ -108,6 +110,7 @@ static int pool_set(void *va, uint32_t phys, uint32_t bytes)
     return 0;
 }
 
+#if 0
 /* Every megabyte keeps its own mark, in RAM and not only in the cache. */
 static int unused_ok(uint8_t *va, uint32_t bytes)
 {
@@ -148,11 +151,11 @@ static int pool_unused(void)
     }
     return -1;
 }
+#endif
 
 static int pool_init(void)
 {
-    if (!pool_unused())
-        return 0;
+    /* WT88047 SD-boot: 0x90000000 overlaps iOS RAM (free 8d300000+32c00000). Use IOMallocContiguous (64 MB) like RAM-boot. */
     for (unsigned i = 0; i < sizeof POOL_MB_TRY / sizeof POOL_MB_TRY[0]; i++) {
         uint32_t bytes = POOL_MB_TRY[i] << 20, phys = 0;
         void *va = IOMallocContiguous(bytes, PAGE, &phys);

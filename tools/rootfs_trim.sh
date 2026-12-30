@@ -23,7 +23,7 @@ rmr private/var/mobile/Library/PreinstalledAssets
 
 # Apps: not needed for the Lock Screen. Setup (activation) and Preferences stay.
 for a in Applications/*.app; do
-    case "$a" in Applications/Setup.app|Applications/Preferences.app) ;; *) rmr "$a" ;; esac
+    case "$a" in Applications/Setup.app|Applications/Preferences.app|Applications/kbd.app) ;; *) rmr "$a" ;; esac
 done
 
 # Fonts: Latin UI fonts stay (Helvetica, Helvetica Neue, Courier, Arial, Georgia,

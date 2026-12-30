@@ -208,6 +208,13 @@ dcache_clean_inv_all:
     bx  lr
     .ltorg
 
+/* AAPCS-safe wrapper for C callers (dcache_clean_inv_all clobbers r4-r11). */
+    .global dcache_flush_all
+dcache_flush_all:
+    push {r4-r11, lr}
+    bl  dcache_clean_inv_all
+    pop {r4-r11, pc}
+
 /*
  * mmu_on(l1): identity map from a short-descriptor L1 table (mmu.h), D-cache
  * on. The D-cache was off, so nothing is dirty: the clean/invalidate only

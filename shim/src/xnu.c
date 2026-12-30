@@ -130,7 +130,10 @@ int xnu_stage(struct xnu_stage *st, const uint8_t *kernel, uint32_t ksize, const
         if (decode_root(p, root, ucrc))
             return XNU_EIMAGE;
         tz = timer_us();
-        fill_phys(p->phys_base, fill, p->rd_phys - p->phys_base);
+        if (p->rd_phys < split->lo_end)
+            fill_phys(p->phys_base, fill, p->rd_phys - p->phys_base);
+        else
+            fill_phys(p->phys_base, fill, split->lo_end - p->phys_base);
     } else {
         /*
          * Zero all of the kernel's memory first: RAM survives the warm reset that
@@ -171,10 +174,21 @@ int xnu_stage(struct xnu_stage *st, const uint8_t *kernel, uint32_t ksize, const
         /* Last: the expanded kernel and the device tree may have come from the high range. */
         uint32_t rd_end = p->rd_phys + ((p->rd_size + XNU_PAGE - 1) & ~(XNU_PAGE - 1));
         tz = timer_us();
-        fill_phys(rd_end, fill, split->lo_end - rd_end);
-        fill_phys(p->args_phys, fill, p->phys_base + p->mem_size - p->args_phys);
-        klog(CON_DIM, " %08x-%08x, %08x-%08x cleared in %ums\n", rd_end, split->lo_end, p->args_phys,
-             p->phys_base + p->mem_size, (uint32_t)((timer_us() - tz) / 1000));
+        if (split->lo_base == split->hi_base && split->lo_end == split->hi_end) {
+            fill_phys(rd_end, fill, p->phys_base + p->mem_size - rd_end);
+            klog(CON_DIM, " %08x-%08x cleared in %ums\n", rd_end, p->phys_base + p->mem_size,
+                 (uint32_t)((timer_us() - tz) / 1000));
+        } else if (p->rd_phys < split->lo_end) {
+            fill_phys(rd_end, fill, split->lo_end - rd_end);
+            fill_phys(p->args_phys, fill, p->phys_base + p->mem_size - p->args_phys);
+            klog(CON_DIM, " %08x-%08x, %08x-%08x cleared in %ums\n", rd_end, split->lo_end, p->args_phys,
+                 p->phys_base + p->mem_size, (uint32_t)((timer_us() - tz) / 1000));
+        } else {
+            fill_phys(p->args_phys, fill, p->rd_phys - p->args_phys);
+            fill_phys(rd_end, fill, p->phys_base + p->mem_size - rd_end);
+            klog(CON_DIM, " %08x-%08x, %08x-%08x cleared in %ums\n", p->args_phys, p->rd_phys, rd_end,
+                 p->phys_base + p->mem_size, (uint32_t)((timer_us() - tz) / 1000));
+        }
     }
     struct adt a;
     rc = adt_open(&a, (void *)(uintptr_t)p->dt_phys, dsize);

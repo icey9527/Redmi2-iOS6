@@ -20,8 +20,9 @@ struct qup {
  * controller reset and its FIFO size read. The caller sets up the pins. */
 int qup_open(struct qup *q);
 
-/* One I2C message to the 7-bit address addr, ended with a STOP: a write of
- * wlen bytes from w, or (r non-null) a read of rlen bytes. 0 or -1. */
+/* One I2C transaction to the 7-bit address addr, ended with a STOP:
+ * write wlen bytes (if w && wlen), optionally followed by a repeated
+ * START and a read of rlen bytes (if r && rlen). 0 or -1. */
 int qup_xfer(struct qup *q, uint8_t addr, const uint8_t *w, unsigned wlen, uint8_t *r, unsigned rlen);
 
 /* Polls phys until (value & mask) == want, for up to us microseconds. */

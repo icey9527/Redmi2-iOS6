@@ -52,7 +52,7 @@ void bpf_tap_out(ifnet_t, uint32_t dlt, mbuf_t, void *header, uint32_t len);
 #define IFF_BASE    0x8802u              /* broadcast, simplex, multicast */
 #define IFF_RUNNING 0x0040u
 #define WL_MTU      1500u
-#define WL_LOST_MS  10000u
+#define WL_LOST_MS  30000u
 
 static ifnet_t wl_if;
 static volatile int wl_up;               /* keys in place: frames may pass */
@@ -66,22 +66,28 @@ static int wl_output(ifnet_t ifp, mbuf_t m)
     static uint8_t ip[4];
     uint32_t n = mbuf_pkthdr_len(m);
     int rc = -1;
+    if (wl_if_out < 5 || wl_out_drop < 5)
+        IOLog("WCNSS: wl_output enter n=%u up=%d\n", n, wl_up);
     bpf_tap_out(ifp, DLT_EN10MB, m, 0, 0);
     lck_mtx_lock(wl_tx_lock);
     if (wl_up && n > 14 && n <= sizeof e && !mbuf_copydata(m, 0, n, e)) {
         uint16_t type = (uint16_t)(e[12] << 8 | e[13]);
         rc = wl_send_locked(f, wlan_data(f, &wl_link, e, type, e + 14, n - 14));
+        if (wl_if_out < 5)
+            IOLog("WCNSS: en0 TX #%u type=%04x len=%u rc=%d\n", wl_if_out + 1, type, n, rc);
         if (type == 0x0800 && n >= 34 && e[26] && (e[26] != ip[0] || e[27] != ip[1] || e[28] != ip[2] || e[29] != ip[3])) {
             char l[80];
             for (int i = 0; i < 4; i++)
                 ip[i] = e[26 + i];
             snprintf(l, sizeof l, "WCNSS: en0 now sends as %u.%u.%u.%u\n", ip[0], ip[1], ip[2], ip[3]);
+            IOLog("%s", l);
             gpu_ramlog(l);
         }
     }
     if (rc && !wl_out_drop++) {
         char l[96];
         snprintf(l, sizeof l, "WCNSS: en0: first frame not sent: %u bytes, up %d, %d\n", n, wl_up, rc);
+        IOLog("%s", l);
         gpu_ramlog(l);
     }
     wl_if_out += !rc;
@@ -113,6 +119,7 @@ static int wl_deliver(const uint8_t *f, uint32_t len)
     if (seen < 3) {
         char l[96];
         snprintf(l, sizeof l, "WCNSS: data frame, control %02x%02x, type %04x, %u bytes\n", f[1], f[0], type, len - at);
+        IOLog("%s", l);
         gpu_ramlog(l);
         seen++;
     }
@@ -209,6 +216,7 @@ static int wl_ioctl(ifnet_t ifp, uint32_t cmd, void *data)
         char l[80];
         known[n++] = cmd;
         snprintf(l, sizeof l, "WCNSS: en0 asked %08x: %d\n", cmd, rc);
+        IOLog("%s", l);
         gpu_ramlog(l);
     }
     return rc;
@@ -251,10 +259,12 @@ static void wl_link_event(int up)
         a8_online(&wl_ui, &wl_link.ap);
     a8_link_data(&wl_ui, d);
     lck_mtx_unlock(wl_tx_lock);
+    ifnet_set_flags(wl_if, up ? IFF_RUNNING : 0, IFF_RUNNING);
     ifnet_event(wl_if, &e);
     wl_event(A8_EV_SSID, 0, 0);
     wl_event(A8_EV_BSSID, 0, 0);
     wl_event(A8_EV_LINK, d, sizeof d);
+    IOLog("%s", up ? "WCNSS: ONLINE\n" : "WCNSS: offline\n");
     gpu_ramlog(up ? "WCNSS: ONLINE\n" : "WCNSS: offline\n");
 }
 
@@ -283,10 +293,12 @@ static int wl_serve(const struct rpm_bus *b, const struct smd_chan *c, uint8_t *
             for (int n; (n = wcn_recv(b, c, m, WLAN_MSG_MAX, 0)) > 0;)
                 wc_log("Wi-Fi message", m[0] | m[1] << 8);
             if (now - wl_ap_ms > WL_LOST_MS) {
+                IOLog("WCNSS: nothing more heard from the network\n");
                 gpu_ramlog("WCNSS: nothing more heard from the network\n");
                 return 1;
             }
             if (wl_tx_full > 100) {
+                IOLog("WCNSS: the engine sends no more\n");
                 gpu_ramlog("WCNSS: the engine sends no more\n");
                 return 1;
             }

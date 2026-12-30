@@ -39,14 +39,23 @@ jobs:
             exit 1
           fi
 
+      - name: Cache sbingner ld64 toolchain
+        id: cache-tc
+        uses: actions/cache@v4
+        with:
+          path: /opt/ios-tc
+          key: ios-tc-sbingner-linux-v1
+
       - name: Install toolchain deps and prebuilt Apple ld64 (sbingner)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang curl xz-utils file libtinfo5 zlib1g libxml2 libstdc++6
-          curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
-          mkdir -p /opt/ios-tc
-          tar --lzma -xf /tmp/tc.tar.lzma -C /opt/ios-tc
-          rm -f /tmp/tc.tar.lzma
+          if [ "${{ steps.cache-tc.outputs.cache-hit }}" != "true" ]; then
+            curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
+            mkdir -p /opt/ios-tc
+            tar --lzma -xf /tmp/tc.tar.lzma -C /opt/ios-tc
+            rm -f /tmp/tc.tar.lzma
+          fi
           TC_DIR=$(find /opt/ios-tc -maxdepth 2 -type d -name bin | head -1)
           echo "TC_BIN=$TC_DIR" >> "$GITHUB_ENV"
           clang --version | head -1
@@ -104,18 +113,36 @@ jobs:
             exit 1
           fi
 
+      - name: Cache toolchain, venv, Zig, and Mesa tarball
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            /opt/ios-tc
+            out/gpu-venv
+            out/zig
+            out/mesa/mesa-25.0.7.tar.xz
+            out/mesa/build
+          key: surnia-gl-linux-v1-${{ hashFiles('gpu/mesa/patches/*.patch', 'gpu/mesa/build.sh') }}
+          restore-keys: |
+            surnia-gl-linux-v1-
+
       - name: Install build deps + prebuilt Apple ld64 (sbingner)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang-15 llvm-15 bison flex ninja-build python3-venv python3-pip xz-utils curl patch file libc++-15-dev libc++abi-15-dev libtinfo5 zlib1g libxml2 libstdc++6
           sudo ln -sf /usr/bin/clang-15 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-15 /usr/local/bin/clang++
-          python3 -m venv out/gpu-venv
-          out/gpu-venv/bin/pip install --quiet meson mako PyYAML
-          curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
-          mkdir -p /opt/ios-tc
-          tar --lzma -xf /tmp/tc.tar.lzma -C /opt/ios-tc
-          rm -f /tmp/tc.tar.lzma
+          if [ ! -x out/gpu-venv/bin/meson ]; then
+            python3 -m venv out/gpu-venv
+            out/gpu-venv/bin/pip install --quiet meson mako PyYAML
+          fi
+          if [ ! -d /opt/ios-tc ]; then
+            curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
+            mkdir -p /opt/ios-tc
+            tar --lzma -xf /tmp/tc.tar.lzma -C /opt/ios-tc
+            rm -f /tmp/tc.tar.lzma
+          fi
           TC_DIR=$(find /opt/ios-tc -maxdepth 2 -type d -name bin | head -1)
           echo "TC_BIN=$TC_DIR" >> "$GITHUB_ENV"
           clang --version | head -1
@@ -126,10 +153,13 @@ jobs:
       - name: Download prebuilt Zig 0.14.0 (Darwin libc headers)
         run: |
           ZIG_VER=0.14.0
-          mkdir -p out/zig
-          curl -sfL -o out/zig/zig.tar.xz "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
-          tar -xf out/zig/zig.tar.xz -C out/zig
-          ln -sfn "zig-linux-x86_64-${ZIG_VER}" out/zig/current
+          if [ ! -x out/zig/current/zig ]; then
+            mkdir -p out/zig
+            curl -sfL -o out/zig/zig.tar.xz "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
+            tar -xf out/zig/zig.tar.xz -C out/zig
+            rm -f out/zig/zig.tar.xz
+            ln -sfn "zig-linux-x86_64-${ZIG_VER}" out/zig/current
+          fi
           out/zig/current/zig version
           ls -d out/zig/current/lib/libc/include/any-macos-any out/zig/current/lib/libcxx/include 2>&1 || true
 

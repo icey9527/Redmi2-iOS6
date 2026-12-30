@@ -47,7 +47,7 @@
 #define TLMM_GPIO_IN_OUT(n)     (TLMM_BASE + 0x1000u * (n) + 0x4u)
 #define TLMM_SDC2_HDRV_PULL     (TLMM_BASE + 0x109000u)       /* pinctrl-msm8916.c SDC_PINGROUP */
 #define TLMM_SDC1_HDRV_PULL     (TLMM_BASE + 0x10A000u)
-#define SURNIA_SD_CD_GPIO       25u                           /* stock DT cd-gpios <&msm_gpio 25 1>, active low */
+#define SURNIA_SD_CD_GPIO       38u                           /* wt88047 DT cd-gpios <&tlmm 38 GPIO_ACTIVE_LOW> (surnia was 25) */
 #define SURNIA_GPIO_VOL_UP      107u          /* msm8916-motorola-common.dtsi, active low */
 /* Touchscreen (stock surnia DT synaptics_dsx_i2c@20 on i2c@78b6000): reset and
  * attention (interrupt) lines, both active low; the bus pins are GPIO 6 (SDA)
@@ -87,6 +87,18 @@
 #define GCC_VOTE_BLSP1_AHB      (1u << 10)
 #define GCC_RCG_UPDATE          (1u << 0)     /* CMD_RCGR */
 #define GCC_RCG_ROOT_OFF        (1u << 31)
+
+/* BLSP1 QUP5 (Redmi 2 WT88047 stock DT i2c@78b9000, focaltech@38 FT6436):
+ * SDA GPIO 18, SCL GPIO 19 (func 2), Reset GPIO 12, IRQ GPIO 13, L17 2.85V, L6 1.8V. */
+#define BLSP1_QUP5_BASE         0x078B9000u
+#define GCC_BLSP1_QUP5_I2C_CMD_RCGR (GCC_BASE + 0x06000u)
+#define GCC_BLSP1_QUP5_I2C_CBCR (GCC_BASE + 0x06020u)
+#define WT88047_TS_SDA_GPIO     18u
+#define WT88047_TS_SCL_GPIO     19u
+#define WT88047_TS_I2C_FUNC     2u
+#define WT88047_TS_RESET_GPIO   12u
+#define WT88047_TS_IRQ_GPIO     13u
+#define WT88047_GPIO_VOL_UP     107u          /* confirmed 0x6b in stock wt88047 boot.img DTB */
 
 /* BLSP1 QUP2 (stock DT i2c@78b6000, qcom,i2c-msm-v2; GIC SPI 96). */
 #define BLSP1_QUP2_BASE         0x078B6000u

@@ -130,6 +130,7 @@ static int wl_request(uint32_t cmd, struct a8_req *r)
         char l[80];
         seen[k / 32] |= 1u << k % 32;
         snprintf(l, sizeof l, "WCNSS: iOS %s %u: %d\n", cmd == A8_SIOCSET ? "sets" : "asks", r->type, rc);
+        IOLog("%s", l);
         gpu_ramlog(l);
     }
     return rc;

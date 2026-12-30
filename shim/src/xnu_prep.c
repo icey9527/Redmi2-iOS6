@@ -208,15 +208,25 @@ int xnu_plan_split(const struct macho_image *k, const struct xnu_split *s, uint3
         return XNU_EIMAGE;
     uint32_t span = align_up(k->vm_hi - virt_base, XNU_PAGE);
     uint32_t phys_base = align_up(s->lo_base, XNU_SECTION);
-    if (phys_base < s->lo_base || s->lo_end <= phys_base || s->hi_base < s->lo_end || s->hi_end <= s->hi_base)
+    int single_hi = (s->lo_base == s->hi_base && s->lo_end == s->hi_end);
+    if (!single_hi && (phys_base < s->lo_base || s->lo_end <= phys_base || s->hi_base < s->lo_end || s->hi_end <= s->hi_base))
         return XNU_ENOROOM;
     uint64_t rd_phys = align_up(phys_base + span + dt_size, XNU_PAGE);
     uint64_t rd_end = rd_phys + align_up(rd_size, XNU_PAGE);
-    if (rd_end > s->lo_end)
-        return XNU_ENOROOM;
-    uint32_t args = align_up(s->hi_base, XNU_PAGE);
+    uint32_t args = single_hi ? (uint32_t)rd_end : align_up(s->hi_base, XNU_PAGE);
     uint32_t wend = s->hi_end & ~(XNU_SECTION - 1);
-    if ((uint64_t)args + XNU_PAGE + XNU_TABLES_SIZE + XNU_MIN_FREE + XNU_PRAM_SIZE > wend)
+    uint32_t top = args + XNU_PAGE;
+    if (!single_hi && rd_end > s->lo_end) {
+        if ((uint64_t)phys_base + span + dt_size > s->lo_end)
+            return XNU_ENOROOM;
+        /* Leave room at hi_base for the uncompressed kernel buffer before decode_root(). */
+        rd_phys = align_up(top + 0x01000000u, XNU_SECTION);
+        rd_end = rd_phys + align_up(rd_size, XNU_PAGE);
+        if (rd_end > wend)
+            return XNU_ENOROOM;
+        top = (uint32_t)rd_end;
+    }
+    if ((uint64_t)top + XNU_TABLES_SIZE + XNU_MIN_FREE + XNU_PRAM_SIZE > wend)
         return XNU_ENOROOM;
     uint32_t mem = wend - phys_base - XNU_PRAM_SIZE;
     if (mem > 0x40000000u)                   /* arm_vm_init caps max_mem at 1 GiB */
@@ -234,7 +244,7 @@ int xnu_plan_split(const struct macho_image *k, const struct xnu_split *s, uint3
     p->rd_phys = (uint32_t)rd_phys;
     p->rd_size = rd_size;
     p->args_phys = args;
-    p->top = args + XNU_PAGE;
+    p->top = top;
 
     /*
      * Until idfix runs (first thing at the kernel's VAs), the window section
@@ -585,6 +595,19 @@ int xnu_fix_dt(struct adt *a, const struct xnu_plan *p, const struct macho_image
                 adt_prop_value(a, mac)[i] = addr[i];
     }
 
+    int root = adt_find(a, "/");
+    if (root >= 0 && dp->serialno && dp->serialno[0]) {
+        char sn[32];
+        uint32_t n = 0;
+        while (n < sizeof(sn) - 1 && dp->serialno[n]) {
+            char c = dp->serialno[n];
+            if (c >= 'a' && c <= 'z')
+                c = (char)(c - 'a' + 'A');
+            sn[n++] = c;
+        }
+        sn[n] = '\0';
+        bad += fix(adt_set(a, root, "serial-number", sn, n + 1), "serial-number", note);
+    }
     int chosen = adt_find(a, "/chosen");
     bad += fix(chosen < 0 ? chosen : 0, "/chosen", note);
     if (chosen >= 0) {

@@ -36,7 +36,9 @@ void smp_report(void)
         IOLog("msmsmp: no valid shim probe (cpus=1, or the firmware refused)\n");
         return;
     }
-    IOLog("msmsmp: TZ boot address call: legacy %x, smccc %x; cores asked %x\n", msm_readl(MB(SMP_MB_SCM_LEGACY)),
+    IOLog("msmsmp: TZ psci %x mc %x buf %x leg %x smccc %x; cores %x\n",
+          msm_readl(MB(SMP_MB_PSCI_VERSION)), msm_readl(MB(SMP_MB_SCM_MC)),
+          msm_readl(MB(SMP_MB_SCM_BUF)), msm_readl(MB(SMP_MB_SCM_LEGACY)),
           msm_readl(MB(SMP_MB_SCM_SMCCC)), msm_readl(MB(SMP_MB_REQUESTED)));
     for (unsigned c = 1; c < 4; c++) {
         uint32_t o = 4u * c;

@@ -224,10 +224,19 @@ static void worker(void *arg, int wait_result)
     }
     if (fail) {
         LOG(b, "%s not available", b->s.slot == SDHC_SLOT_EMMC ? "eMMC" : "microSD card");
+        /* Print cd state again later so it stays visible after Still waiting for root device. */
+        if (b->s.slot == SDHC_SLOT_SD) {
+            IOSleep(15000);
+            LOG(b, "still no card (re-probe)");
+            fail = sdhc_init(&b->s.h, b->s.slot);
+            if (!fail)
+                goto card_ready;
+        }
         /* The service stays unregistered: nothing above it will match. */
         thread_terminate(current_thread());
         return;
     }
+card_ready:
 #ifdef SDTEST
     sd_test(b);                                        /* never published: nothing can be mounted or written */
     return;

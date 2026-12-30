@@ -61,6 +61,13 @@ static const struct {
     { PM8916_SID_1, PM8916_L12_BASE + SPMI_REG_ENABLE },
     { PM8916_SID_1, PM8916_L16_BASE + SPMI_REG_VOLTAGE_SET },
     { PM8916_SID_1, PM8916_L16_BASE + SPMI_REG_ENABLE },
+    /* WT88047 LCD backlight (PM8916 MPP4 EN_CTL + LPG ch0 PWM regs only;
+     * no regulator voltage regs). */
+    { PM8916_SID_0, 0xA346u },
+    { PM8916_SID_1, 0xBC44u },
+    { PM8916_SID_1, 0xBC45u },
+    { PM8916_SID_1, 0xBC46u },
+    { PM8916_SID_1, 0xBC47u },
 };
 
 #define APID_CACHE 8

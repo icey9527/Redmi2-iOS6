@@ -183,6 +183,7 @@ struct xnu_dt_params {
     uint32_t seed;                /* entropy for /chosen/random-seed */
     uint32_t fb_phys, fb_size;    /* /vram */
     uint64_t unique_id;           /* /chosen/unique-chip-id (iBoot: the ECID); 0 leaves it */
+    const char *serialno;         /* /serial-number (from androidboot.serialno) */
 };
 
 /*

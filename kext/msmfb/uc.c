@@ -103,9 +103,10 @@ static IOReturn uc_externalMethod(struct fb_uc *u, uint32_t selector, struct ext
     if (refused) {
         if (selector < 32 && !(told & (1u << selector))) {
             told |= 1u << selector;
-            IOLog("msmfb: selector %u %s (in %u, out %u, struct %u)\n", selector,
-                  refused == 2 ? "has the wrong arguments" : "unsupported", a->scalar_in_count,
-                  a->scalar_out_count, a->struct_in_size);
+            if (refused == 2 || (selector != 19 && selector != 27 && selector != 28))
+                IOLog("msmfb: selector %u %s (in %u, out %u, struct %u)\n", selector,
+                      refused == 2 ? "has the wrong arguments" : "unsupported", a->scalar_in_count,
+                      a->scalar_out_count, a->struct_in_size);
         }
         return refused == 2 ? kIOReturnBadArgument : kIOReturnUnsupported;
     }

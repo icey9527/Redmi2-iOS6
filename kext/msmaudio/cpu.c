@@ -170,7 +170,7 @@ static void read_regs(void)
 #define PLOG_PHYS  0xBFF00000u
 #define PLOG_LEN   0xF8000u
 #define PLOG_MAGIC 0x474C5053u
-static char smp_lines[2048];
+static char smp_lines[256];
 static unsigned smp_len, plog_boot, plog_head;
 
 static void plog_smp_scan(void)

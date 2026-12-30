@@ -36,10 +36,11 @@ __attribute__((used)) struct kmod_info kmod_info = {
     .stop = kmod_stop,
 };
 
-/* The kext's classes: MSMAudio, and MSMGPU with its user client. */
+/* The kext's classes: MSMAudio, MSMRTC, and MSMGPU with its user client. */
 static void kext_init(void)
 {
     audio_meta_init();
+    wt_rtc_meta_init();
     gpu_meta_init();
 #ifdef WCN
     wl_meta_init();
@@ -49,6 +50,7 @@ static void kext_init(void)
 static void kext_fini(void)
 {
     gpu_meta_fini();
+    wt_rtc_meta_fini();
     audio_meta_fini();
 }
 

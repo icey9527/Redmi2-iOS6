@@ -10,7 +10,10 @@
 #include "io.h"
 #include "lib.h"
 #include "log.h"
+#include "soc.h"
 #include "smp.h"
+
+extern void dcache_flush_all(void);
 
 /* The block-head switch on, with a 16-cycle settle count (BHS_CNT 0x10). */
 #define PWR_GATE_BHS_ON 0x10000001u
@@ -99,18 +102,18 @@ static uint32_t scm_buffered_boot_addr(uint32_t flags, uint32_t addr)
 #define SCM_INTERRUPTED  1u
 #define SCM_V2_EBUSY     0xFFFFFFF4u   /* -12 */
 
-static uint32_t scm_mc_boot_addr(uint32_t addr)
+static uint32_t scm_mc_boot_addr_aff(uint32_t addr, uint32_t aff0, uint32_t flags)
 {
     static volatile uint32_t ext[8] __attribute__((aligned(64)));
-    ext[0] = 0xFFFFFFFFu;         /* aff2 */
-    ext[1] = 0xFFFFFFFFu;         /* aff3 */
-    ext[2] = SCM_MC_COLDBOOT;     /* flags */
+    ext[0] = 0xFFFFFFFFu;         /* aff2 = ~0 (cloud-verified U-Boot/Linux) */
+    ext[1] = 0xFFFFFFFFu;         /* aff3 = ~0 */
+    ext[2] = flags;               /* flags: COLDBOOT (0x02), AArch32 */
     for (int i = 3; i < 8; i++)
         ext[i] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
     uint32_t r, session = 0;
     for (int tries = 0; tries < 100; tries++) {
-        r = smc_call7(SCM_MC_FNID, 6u /* QCOM_SCM_ARGS(6) */, addr, 0xFFFFFFFFu, 0xFFFFFFFFu,
+        r = smc_call7(SCM_MC_FNID, 6u /* QCOM_SCM_ARGS(6) */, addr, aff0, 0xFFFFFFFFu /* aff1 = ~0 */,
                       (uint32_t)(uintptr_t)ext, session, &session);
         if (r == SCM_V2_EBUSY)
             udelay(30);
@@ -118,6 +121,11 @@ static uint32_t scm_mc_boot_addr(uint32_t addr)
             break;
     }
     return r;
+}
+
+static uint32_t scm_mc_boot_addr(uint32_t addr)
+{
+    return scm_mc_boot_addr_aff(addr, 0xFFFFFFFFu, SCM_MC_COLDBOOT);
 }
 
 int smp_probe(unsigned ncpus)
@@ -137,8 +145,8 @@ int smp_probe(unsigned ncpus)
         return 0;
     }
 
-    /* The pen. */
     k_memcpy((void *)(uintptr_t)SMP_PEN_PHYS, smp_pen, pen_len);
+    dcache_flush_all();
     for (unsigned c = 0; c < 4; c++)
         mb_write(SMP_MB_WAIT_US + 4u * c, SMP_NOT_TRIED);
     mb_write(SMP_MB_SCM_SMCCC, SMP_NOT_TRIED);
@@ -158,34 +166,30 @@ int smp_probe(unsigned ncpus)
     mb_write(SMP_MB_PSCI_VERSION, pv);
     int use_psci = pv != 0xFFFFFFFFu && pv >= 2u && (pv >> 16) <= 1u;
     klog(CON_NORMAL, "smp: PSCI version %08x: %s\n", pv, use_psci ? "CPU_ON" : "none, the SCM boot address");
-    uint32_t rm = SMP_NOT_TRIED;
+    uint32_t rm = SMP_NOT_TRIED, rb = SMP_NOT_TRIED;
     if (!use_psci) {
-        rm = scm_mc_boot_addr(SMP_PEN_PHYS);
-        mb_write(SMP_MB_SCM_MC, rm);
-        klog(rm ? CON_BAD : CON_GOOD, "smp: TZ boot address %08x, multi-cluster call: %d\n", SMP_PEN_PHYS, (int)rm);
+        /* Try legacy buffered SCM FIRST: TZ.BF.2.2 verified to accept r0=1 for WCNSS PIL
+         * while rejecting SMCCC v2 (0x020002xx -> -4). */
+        rb = scm_buffered_boot_addr(flags, SMP_PEN_PHYS);
+        mb_write(SMP_MB_SCM_BUF, rb);
+        klog(rb ? CON_BAD : CON_GOOD, "smp: TZ boot addr legacy buf=%x flags=%x\n", rb, flags);
+        if (rb) {
+            rm = scm_mc_boot_addr(SMP_PEN_PHYS);
+            mb_write(SMP_MB_SCM_MC, rm);
+            klog(rm ? CON_BAD : CON_GOOD, "smp: TZ boot addr mc=%x\n", rm);
+        }
     }
-    if (!use_psci && rm) {
-        static volatile uint32_t context_id;
-        uint32_t rl = smc_call4(smp_scm_legacy_id(1, 1, 2), (uint32_t)(uintptr_t)&context_id, flags, SMP_PEN_PHYS);
+    if (!use_psci && rb && rm) {
+        uint32_t rl = smc_call4(smp_scm_legacy_id(1, 1, 2), flags, SMP_PEN_PHYS, 0);
         mb_write(SMP_MB_SCM_LEGACY, rl);
         uint32_t rs = SMP_NOT_TRIED;
         if (rl) {
             rs = smc_call4(0x82000101u, 2u, flags, SMP_PEN_PHYS);
             mb_write(SMP_MB_SCM_SMCCC, rs);
         }
-        if (rs == SMP_NOT_TRIED)
-            klog(CON_NORMAL, "smp: TZ boot address %08x for cores %x: legacy %d\n", SMP_PEN_PHYS, want, (int)rl);
-        else
-            klog(rl && rs ? CON_BAD : CON_NORMAL, "smp: TZ boot address %08x for cores %x: legacy %d, smccc %d\n",
-                 SMP_PEN_PHYS, want, (int)rl, (int)rs);
-        uint32_t rb = SMP_NOT_TRIED;
-        if (rl && rs) {
-            rb = scm_buffered_boot_addr(flags, SMP_PEN_PHYS);
-            mb_write(SMP_MB_SCM_BUF, rb);
-            klog(rb ? CON_BAD : CON_NORMAL, "smp: TZ boot address, buffered call: %d\n", (int)rb);
-        }
-        if (rl && rs && rb)
-            return 0;   /* TZ would not start them where we want: leave them off */
+        klog(rl && rs ? CON_BAD : CON_NORMAL, "smp: TZ boot addr legacy=%x smccc=%x\n", rl, rs);
+        if (rl && rs)
+            return 0;
     }
 
     mb_write(SMP_MB_REQUESTED, want);
@@ -202,12 +206,25 @@ int smp_probe(unsigned ncpus)
             }
         } else {
             power_up(c);
+            /* Send wakeup SGI + SEV (Linux arch/arm/mach-qcom/platsmp.c). */
+            writel((1u << (16u + c)) | 0u, GICD_BASE + GICD_SGIR);
+            __asm__ volatile("dsb sy\n\tsev" ::: "memory");
         }
         uint32_t ok = SMP_ALIVE | c;
         while (mb_read(SMP_MB_ALIVE + 4u * c) != ok && timer_us() - t0 < 50000u)
             ;
+        if (!use_psci && mb_read(SMP_MB_ALIVE + 4u * c) != ok) {
+            /* Second chance: set BIT17 (0x20088) seen in mainline qcom_cpu_boot, + SGI + SEV. */
+            uint32_t acc = SMP_ACC_BASE + c * SMP_ACC_STRIDE;
+            writel(0x00020088u, acc + SMP_ACC_CPU_PWR_CTL);
+            writel((1u << (16u + c)) | 0u, GICD_BASE + GICD_SGIR);
+            __asm__ volatile("dsb sy\n\tsev" ::: "memory");
+            while (mb_read(SMP_MB_ALIVE + 4u * c) != ok && timer_us() - t0 < 100000u)
+                ;
+        }
         uint32_t us = (uint32_t)(timer_us() - t0);
         uint32_t pwr = readl(SMP_ACC_BASE + c * SMP_ACC_STRIDE + SMP_ACC_CPU_PWR_CTL);
+        uint32_t gate = readl(SMP_ACC_BASE + c * SMP_ACC_STRIDE + SMP_ACC_PWR_GATE_CTL);
         mb_write(SMP_MB_PWR_CTL + 4u * c, pwr);
         if (mb_read(SMP_MB_ALIVE + 4u * c) == ok) {
             mb_write(SMP_MB_WAIT_US + 4u * c, us);
@@ -215,7 +232,8 @@ int smp_probe(unsigned ncpus)
                  mb_read(SMP_MB_MPIDR + 4u * c), mb_read(SMP_MB_SCTLR + 4u * c), mb_read(SMP_MB_CPSR + 4u * c));
             alive++;
         } else {
-            klog(CON_BAD, "smp: cpu%u silent after 50ms (pwr_ctl %08x)\n", c, pwr);
+            klog(CON_BAD, "smp: cpu%u silent (buf=%x mc=%x post=%08x gate=%08x)\n",
+                 c, mb_read(SMP_MB_SCM_BUF), mb_read(SMP_MB_SCM_MC), pwr, gate);
         }
     }
     return alive;

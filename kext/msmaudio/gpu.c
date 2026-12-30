@@ -793,25 +793,8 @@ void gpu_hw_report(void)
 #define RL_CAP  (RL_ZONE - 12u)
 void gpu_ramlog(const char *s)
 {
-    static volatile uint32_t *hdr;      /* persistent_ram_buffer: sig, start (next write), size */
-    static uint32_t at, size;
-    if (!hdr) {
-        hdr = (volatile uint32_t *)ml_io_map(RL_PHYS, RL_ZONE);
-        if (!hdr)
-            return;
-        hdr[0] = 0x43474244u;          /* "DBGC" */
-    }
-    volatile uint8_t *d = (volatile uint8_t *)(hdr + 3);
-    for (; *s; s++) {
-        d[at] = (uint8_t)*s;
-        at = at + 1u < RL_CAP ? at + 1u : 0;
-        if (size < RL_CAP)
-            size++;
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-    hdr[1] = at;
-    hdr[2] = size;
-    __asm__ volatile("dsb sy" ::: "memory");
+    /* WT88047 single_hi has no 0xaf020000 ramoops carve-out (live XNU/md0 RAM). */
+    (void)s;
 }
 
 /*

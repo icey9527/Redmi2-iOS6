@@ -184,17 +184,23 @@ static int probe_focaltech(ts_i2c_fn i2c, void *ctx, const struct ts_board *boar
     uint8_t name[TS_FT_NAME_LEN];
     if (!board->panel_w || !board->panel_h)
         return -1;
-    if (ft_read(i2c, ctx, TS_FT_REG_NAME, name, sizeof(name)))
-        return -1;
     zero(id, sizeof(*id));
     id->vendor = TS_VENDOR_FOCALTECH;
     id->i2c_addr = TS_FT_ADDR;
-    for (unsigned i = 0; i < TS_FT_NAME_LEN; i++)
-        id->ft_name[i] = name[i] >= 0x20 && name[i] < 0x7f ? (char)name[i] : '.';
-    id->ft_fw = ts_ft_classify_name(name);
+    /* Non-EDT FocalTech parts (e.g. FT6436) may NACK reg 0xbb; fall
+     * through to reg 0xa3 chip id instead of giving up immediately. */
+    int have_name = !ft_read(i2c, ctx, TS_FT_REG_NAME, name, sizeof(name));
+    if (have_name) {
+        for (unsigned i = 0; i < TS_FT_NAME_LEN; i++)
+            id->ft_name[i] = name[i] >= 0x20 && name[i] < 0x7f ? (char)name[i] : '.';
+        id->ft_fw = ts_ft_classify_name(name);
+    } else {
+        id->ft_fw = TS_FT_UNKNOWN;
+    }
     if (id->ft_fw == TS_FT_UNKNOWN) {
-        if (ft_read(i2c, ctx, TS_FT_REG_CHIP_ID, &id->ft_chip_id, 1) ||
-            ft_read(i2c, ctx, TS_FT_REG_FW_ID, id->ft_fw_id, 2) ||
+        if (ft_read(i2c, ctx, TS_FT_REG_CHIP_ID, &id->ft_chip_id, 1))
+            return have_name ? -3 : -1;
+        if (ft_read(i2c, ctx, TS_FT_REG_FW_ID, id->ft_fw_id, 2) ||
             ft_read(i2c, ctx, TS_FT_REG_VENDOR, &id->ft_vendor_id, 1))
             return -3;
         /* A wholly blank identity (chip id 0) is a stuck or foreign

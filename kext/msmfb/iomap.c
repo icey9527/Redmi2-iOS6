@@ -30,20 +30,14 @@ static struct window windows[] = {
     { SDHC2_CORE, 0x1000u, 1, "SDHC2", 0 },
     { SPMI_CORE, SPMI_CORE_SIZE, 0, "SPMI core", 0 },
     { SPMI_CNFG, 0x1000u, 0, "SPMI cnfg", 0 },
-    /* touchscreen (ts.c) */
-    { GCC_BASE + 0x01000u, 0x3000u, 1, "GCC BLSP1", 0 },       /* BLSP1 AHB, QUP2 I2C RCG and branch */
+    /* touchscreen (ts.c): Redmi 2 WT88047 FocalTech FT6436 on BLSP1 QUP5 */
+    { GCC_BASE + 0x01000u, 0x1000u, 1, "GCC BLSP1", 0 },       /* BLSP1 AHB */
+    { GCC_BLSP1_QUP5_I2C_CMD_RCGR, 0x1000u, 1, "GCC QUP5", 0 },
     { GCC_APCS_CLOCK_BRANCH_ENA_VOTE & ~0xFFFu, 0x1000u, 1, "GCC vote", 0 },
-    { TLMM_BASE + 0x1000u * SURNIA_TS_SDA_GPIO, 0x2000u, 1, "TLMM ts i2c", 0 },
-    { TLMM_BASE + 0x1000u * SURNIA_TS_RESET_GPIO, 0x2000u, 1, "TLMM ts", 0 },
-    { TLMM_BASE + 0x1000u * SURNIA_GPIO_VOL_UP, 0x1000u, 1, "TLMM vol+", 0 },
-    { BLSP1_QUP2_BASE, 0x1000u, 1, "BLSP1 QUP2", 0 },
-    /* backlight (bl.c): QUP1 and its pins; its clock is in "GCC BLSP1" */
-    { BLSP1_QUP1_BASE, 0x1000u, 1, "BLSP1 QUP1", 0 },
-    { TLMM_BASE + 0x1000u * SURNIA_BL_SDA_GPIO, 0x2000u, 1, "TLMM bl i2c", 0 },
-    /* battery (bat.c): QUP4, its I2C RCG and branch, its pins */
-    { BLSP1_QUP4_BASE, 0x1000u, 1, "BLSP1 QUP4", 0 },
-    { GCC_BLSP1_QUP4_I2C_CMD_RCGR, 0x1000u, 1, "GCC QUP4", 0 },
-    { TLMM_BASE + 0x1000u * SURNIA_BAT_SDA_GPIO, 0x2000u, 1, "TLMM bat i2c", 0 },
+    { TLMM_BASE + 0x1000u * WT88047_TS_SDA_GPIO, 0x2000u, 1, "TLMM ts i2c", 0 },
+    { TLMM_BASE + 0x1000u * WT88047_TS_RESET_GPIO, 0x2000u, 1, "TLMM ts", 0 },
+    { TLMM_BASE + 0x1000u * WT88047_GPIO_VOL_UP, 0x1000u, 1, "TLMM vol+", 0 },
+    { BLSP1_QUP5_BASE, 0x1000u, 1, "BLSP1 QUP5", 0 },
     /* RPM requests (rpm.c) */
     { SMEM_BASE, SMEM_SIZE, 1, "SMEM", 0 },
     { RPM_MSG_RAM_BASE, RPM_MSG_RAM_SIZE, 1, "RPM msg RAM", 0 },
