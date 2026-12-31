@@ -25,6 +25,8 @@
 #define MTS_BTN_VOLDN  (1u << 1)   /* PMIC RESIN */
 #define MTS_BTN_VOLUP  (1u << 2)   /* GPIO 107, active low */
 #define MTS_BTN_HOME   (1u << 3)   /* bottom center capacitive key */
+#define MTS_BTN_MENU   (1u << 4)   /* bottom left capacitive key */
+#define MTS_BTN_BACK   (1u << 5)   /* bottom right capacitive key */
 
 /* contact types (tscore.h TS_*) */
 #define MTS_FINGER 1u

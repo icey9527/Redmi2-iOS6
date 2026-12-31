@@ -236,22 +236,33 @@ static IOReturn cam_go(void *owner, int cam, int mode)
     cap_unit = cam == CAM_FRONT;
     cs.owner = owner;           /* from here on cam_stop undoes it all */
     uint16_t id = 0;
-    int bad = cci_reset(cam == CAM_FRONT) ||
-              sensor_read(cam == CAM_FRONT ? FRONT_ADDR : REAR_ADDR, cam == CAM_FRONT ? 0u : REAR_ID_REG, &id) ||
-              cap_power(1);
+    const char *step = "cci";
+    int bad = cci_reset(cam == CAM_FRONT);
+    if (!bad) {
+        step = "id";
+        bad = sensor_read(cam == CAM_FRONT ? FRONT_ADDR : REAR_ADDR, cam == CAM_FRONT ? 0u : REAR_ID_REG, &id);
+    }
+    if (!bad) {
+        step = "cap_pwr";
+        bad = cap_power(1);
+    }
     if (!bad) {
         cap_receiver();
         cap_writer(cs.line, cs.rows, buf_phys(0), buf_phys(1));
-        bad = cam == CAM_FRONT ? front_configure() || sensor_write(FRONT_ADDR, 0x3400, 0x7a24)
-                               : rear_configure(mode) || sensor_write8(REAR_ADDR, 0x0100, 1);
+        step = "sensor_cfg";
+        bad = cam == CAM_FRONT ? front_configure() : rear_configure(mode);
+    }
+    if (!bad) {
+        step = "stream_on";
+        bad = cam == CAM_FRONT ? sensor_write(FRONT_ADDR, 0x3400, 0x7a24) : sensor_write8(REAR_ADDR, 0x0100, 1);
     }
     if (bad) {
-        STEP("camera %d (ID %04x) does not start, bus status %08x", cam, id, last_status);
+        IOLog("msmcam: start failed at %s cam=%d id=%04x status=%08x\n", step, cam, id, last_status);
         cam_stop();
         return kIOReturnIOError;
     }
     if (cam == CAM_REAR && motor_on())
-        STEP("the focus motor does not answer, status %08x", last_status);
+        IOLog("msmcam: motor_on failed status=%08x\n", last_status);
     /* The write master only counts lines: let whole frames come before the
      * router opens, or every picture is shifted. */
     IOSleep(cam == CAM_FRONT ? 300 : 100);
@@ -264,7 +275,7 @@ static IOReturn cam_go(void *owner, int cam, int mode)
     }
     thread_deallocate(th);
     wr(ISPIF(0x248), 0xfffffdffu);      /* raw 0, channel 0: on at the next frame */
-    STEP("camera %d mode %d started, buffers at %08x", cam, mode, cs.phys);
+    IOLog("msmcam: started cam=%d mode=%d id=%04x buffers=%08x %ux%u\n", cam, mode, id, cs.phys, cs.line, cs.rows);
     return kIOReturnSuccess;
 }
 

@@ -26,7 +26,7 @@ struct ts_state {
     unsigned n;
     struct ts_contact c[TS_MAX_CONTACTS];
     uint8_t buttons;           /* MTS_BTN_* */
-    uint8_t vkey_home;         /* capacitive Home (y >= 1280, center) */
+    uint8_t vkeys;             /* capacitive strip: MTS_BTN_MENU/HOME/BACK */
     uint8_t vkey_logged;       /* log pacing for bottom strip */
     uint8_t ready;             /* bring-up done: max_x/max_y valid */
     uint8_t rlen_cap;          /* active report read length (63 or 33) */
@@ -311,7 +311,7 @@ static void ts_report(struct ts_state *s)
     }
     /* Scan bottom capacitive strip (WT88047 gen-vkeys: y=1280..1400, Menu/Home/Back)
      * BEFORE ts_ft_contacts() filters out y > 1279. */
-    uint8_t vhome = 0;
+    uint8_t vkeys = 0;
     for (unsigned i = 0; i < td && i < 10u; i++) {
         const uint8_t *p = s->buf + 3 + i * 6;
         unsigned ev = p[0] >> 6;
@@ -320,15 +320,24 @@ static void ts_report(struct ts_state *s)
         unsigned x = ((p[0] & 0x0fu) << 8) | p[1];
         unsigned y = ((p[2] & 0x0fu) << 8) | p[3];
         if (y >= 1290u && y <= 1450u) {
-            if (!s->vkey_home && s->vkey_logged < 16u) {
+            if (!s->vkeys && s->vkey_logged < 16u) {
                 LOG("vkey %u,%u", x, y);
                 s->vkey_logged++;
             }
-            if (x >= 200u && x <= 520u)
-                vhome = 1;
+            /* WT88047 strip zones (panel x 0..719): Menu | Home | Back.
+             * Home keeps its proven wide 240..520 window; the side keys
+             * take what is left. First strip contact wins per report is
+             * not enforced: simultaneous zones OR together, hidd acts on
+             * each rising edge once. */
+            if (x < 240u)
+                vkeys |= MTS_BTN_MENU;
+            else if (x <= 520u)
+                vkeys |= MTS_BTN_HOME;
+            else
+                vkeys |= MTS_BTN_BACK;
         }
     }
-    s->vkey_home = vhome;
+    s->vkeys = vkeys;
 
     /* When display is off, drop screen touches (keep capacitive Home & Power active). */
     int n = 0;
@@ -372,9 +381,9 @@ static uint8_t read_buttons(const struct ts_state *s)
     /* Physical Volume Up button (WT88047 GPIO 107, active low). */
     if (!(msm_readl(TLMM_GPIO_IN_OUT(WT88047_GPIO_VOL_UP)) & 1u))
         b |= MTS_BTN_VOLUP;
-    /* Bottom center capacitive Home key (requires new surnia_hidd with MTS_BTN_HOME). */
-    if (s && s->vkey_home)
-        b |= MTS_BTN_HOME;
+    /* Bottom capacitive Menu/Home/Back strip (requires new surnia_hidd). */
+    if (s)
+        b |= s->vkeys & (MTS_BTN_MENU | MTS_BTN_HOME | MTS_BTN_BACK);
     return b;
 }
 
@@ -386,7 +395,7 @@ static void poll_buttons(struct ts_state *s)
     if (b == s->buttons)
         return;
     uint8_t pressed = (uint8_t)(b & ~s->buttons);
-    if ((pressed & (MTS_BTN_POWER | MTS_BTN_HOME | MTS_BTN_VOLUP)) && btn_logged < 20u) {
+    if ((pressed & (MTS_BTN_POWER | MTS_BTN_MENU | MTS_BTN_HOME | MTS_BTN_BACK | MTS_BTN_VOLUP)) && btn_logged < 20u) {
         IOLog("msmbl: btn %02x -> %02x disp=%d\n", s->buttons, b, bl_disp_on);
         btn_logged++;
     }
@@ -418,7 +427,7 @@ static void ts_thread(void *arg, int wait_result)
         lck_mtx_unlock(s->lock);
     }
     for (unsigned tick = 0;; tick++) {
-        if (touch && (attn_low(b) || s->n || s->vkey_home || !(tick & 7u))) {
+        if (touch && (attn_low(b) || s->n || s->vkeys || !(tick & 7u))) {
             ts_report(s);
             IOSleep(8);
         } else {

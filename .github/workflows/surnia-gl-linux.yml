@@ -10,7 +10,14 @@ on:
     branches: [debug/ios6]
     paths:
       - '.github/workflows/surnia-gl-linux.yml'
+      - 'hid/**'
+      - 'kext/msmfb/tsuser.h'
   workflow_dispatch:
+    inputs:
+      only_hidd:
+        description: 'Build only surnia_hidd (skip keybag and SurniaGL)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -62,6 +69,8 @@ jobs:
           "$TC_DIR/ld" -v 2>&1 || true
 
       - name: Build surnia_keybag and surnia_hidd (armv7 Mach-O iOS 6)
+        env:
+          ONLY_HIDD: ${{ inputs.only_hidd }}
         run: |
           CC="clang -arch armv7 -target armv7-apple-ios6.0 -nostdlibinc -ffreestanding -fno-stack-protector -fno-builtin -O2 -Wall -Wextra -Werror -Wno-incompatible-sysroot -Wno-unused-command-line-argument"
           mkdir -p out/keybag out/hid dist
@@ -73,17 +82,19 @@ jobs:
             VER_ARGS="-platform_version ios 6.0 6.0"
           fi
           echo "LD flags: $VER_ARGS"
-          $CC -c keybag/surnia_keybag.c -o out/keybag/surnia_keybag.o
-          "$LD" -arch armv7 $VER_ARGS -e _main \
-            out/keybag/surnia_keybag.o keybag/libSystem.tbd keybag/IOKit.tbd \
-            -o dist/surnia_keybag
+          if [ "$ONLY_HIDD" != "true" ]; then
+            $CC -c keybag/surnia_keybag.c -o out/keybag/surnia_keybag.o
+            "$LD" -arch armv7 $VER_ARGS -e _main \
+              out/keybag/surnia_keybag.o keybag/libSystem.tbd keybag/IOKit.tbd \
+              -o dist/surnia_keybag
+          fi
           $CC -c hid/surnia_hidd.c -o out/hid/surnia_hidd.o
           $CC -c hid/hidcore.c -o out/hid/hidcore.o
           "$LD" -arch armv7 $VER_ARGS -e _main \
             out/hid/surnia_hidd.o out/hid/hidcore.o \
             hid/libSystem.tbd hid/IOKit.tbd hid/CoreFoundation.tbd \
             -o dist/surnia_hidd
-          file dist/surnia_keybag dist/surnia_hidd
+          file dist/*
           (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
 
       - name: Upload userland artifact
@@ -95,6 +106,7 @@ jobs:
           retention-days: 7
 
   surnia-gl:
+    if: ${{ !inputs.only_hidd }}
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:

@@ -19,8 +19,11 @@
  * pressure and major radius of these events (digitizer fields 5-10, 0x14).
  *
  * Buttons, as consumer-page keys (what backboardd takes from the iPhone's
- * own buttons): Power -> Power (0x30), Volume Up -> Menu, i.e. Home (0x40)
- * (surnia has no Home button), Volume Down -> Volume Decrement (0xea).
+ * own buttons): Power -> Power (0x30), Volume Up -> Volume Increment
+ * (0xe9), Volume Down -> Volume Decrement (0xea), capacitive Home -> Menu,
+ * i.e. Home (0x40). Capacitive Menu double-presses Home (app switcher);
+ * capacitive Back short-press injects a left-edge right swipe, long-press
+ * sends consumer Snapshot (0x65).
  *
  * Polls the user client every 8 ms (TODO(tsuc): a blocking read). Logs to
  * the console and to LOG_PATH on the root file system (the SD card).
@@ -336,20 +339,135 @@ static const struct {
     { MTS_BTN_HOME,  0x40, "home" },
 };
 
-static void send_buttons(IOHIDEventSystemClientRef sys, uint8_t before, uint8_t now_b)
+static void send_key(IOHIDEventSystemClientRef sys, uint16_t usage, Boolean down, const char *name)
+{
+    IOHIDEventRef e =
+        IOHIDEventCreateKeyboardEvent(kCFAllocatorDefault, mach_absolute_time(), PAGE_CONSUMER, usage, down, 0);
+    if (e) {
+        dispatch(sys, e, name);
+        CFRelease(e);
+    }
+}
+
+/* Capacitive Menu/Back actions run on their own thread: a double-Home or
+ * a 240 ms edge swipe must not stall the main loop, which is the only
+ * reader of touch reports. One action at a time; a press during an
+ * action is logged and dropped, not queued. */
+#define ACTION_MENU 1     /* double Home (0x40): app switcher */
+#define ACTION_BACK 2     /* left-edge right swipe */
+#define ACTION_SNAPSHOT 3 /* consumer Snapshot (0x65) */
+static IOHIDEventSystemClientRef action_sys;
+static volatile int action_kind; /* 0 idle, else ACTION_* */
+
+static void send_edge_swipe(IOHIDEventSystemClientRef sys)
+{
+    /* Reserved slot 31 (index 32): real contacts use slots 0..9. */
+    const unsigned steps = 12;
+    for (unsigned i = 0; i <= steps; i++) {
+        float x = 0.01f + 0.44f * (float)i / (float)steps;
+        uint32_t mask = i == 0 ? (HID_RANGE | HID_TOUCH | HID_IDENTITY | HID_POSITION) : HID_POSITION;
+        AbsoluteTime now = mach_absolute_time();
+        IOHIDEventRef hand = IOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, now, TRANSDUCER_HAND, 0, 0, mask,
+                                                            0, 0, 0, 0, 0, 0, 1, 1, 0);
+        if (!hand)
+            return;
+        IOHIDEventRef e = IOHIDEventCreateDigitizerFingerEvent(kCFAllocatorDefault, now, 32, 33, mask, x, 0.5f, 0,
+                                                               0.5f, 0, 1, 1, 0);
+        if (e) {
+            IOHIDEventSetFloatValue(e, FIELD_DIGITIZER_MAJOR_RADIUS, 0.05f);
+            IOHIDEventAppendEvent(hand, e);
+            CFRelease(e);
+        }
+        dispatch(sys, hand, "back swipe");
+        CFRelease(hand);
+        usleep(20000);
+    }
+    AbsoluteTime now = mach_absolute_time();
+    uint32_t mask = HID_RANGE | HID_TOUCH | HID_IDENTITY;
+    IOHIDEventRef hand = IOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, now, TRANSDUCER_HAND, 0, 0, mask, 0, 0,
+                                                        0, 0, 0, 0, 0, 0, 0);
+    if (!hand)
+        return;
+    IOHIDEventRef e = IOHIDEventCreateDigitizerFingerEvent(kCFAllocatorDefault, now, 32, 33, mask, 0.45f, 0.5f, 0,
+                                                           0, 0, 0, 0, 0);
+    if (e) {
+        IOHIDEventAppendEvent(hand, e);
+        CFRelease(e);
+    }
+    dispatch(sys, hand, "back swipe up");
+    CFRelease(hand);
+}
+
+static void *action_thread(void *arg)
+{
+    (void)arg;
+    IOHIDEventSystemClientRef sys = action_sys;
+    int kind = action_kind;
+    if (kind == ACTION_MENU) {
+        for (int i = 0; i < 2; i++) {
+            send_key(sys, 0x40, 1, "menu (home)");
+            usleep(60000);
+            send_key(sys, 0x40, 0, "menu (home)");
+            if (i == 0)
+                usleep(120000);
+        }
+    } else if (kind == ACTION_BACK) {
+        send_edge_swipe(sys);
+    } else if (kind == ACTION_SNAPSHOT) {
+        send_key(sys, 0x65, 1, "snapshot");
+        usleep(80000);
+        send_key(sys, 0x65, 0, "snapshot");
+    }
+    action_kind = 0;
+    return 0;
+}
+
+static void start_action(IOHIDEventSystemClientRef sys, int kind, const char *name)
+{
+    if (action_kind) {
+        SAY("surnia_hidd: %s dropped, action %d running\n", name, action_kind);
+        return;
+    }
+    action_sys = sys;
+    action_kind = kind;
+    pthread_t t;
+    if (pthread_create(&t, 0, action_thread, 0)) {
+        SAY("surnia_hidd: %s: no action thread\n", name);
+        action_kind = 0;
+    }
+}
+
+static unsigned back_down_ms;
+
+static void send_buttons(IOHIDEventSystemClientRef sys, uint8_t before, uint8_t now_b, unsigned fingers)
 {
     for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         if (!((before ^ now_b) & keys[i].bit))
             continue;
         Boolean down = (now_b & keys[i].bit) != 0;
-        IOHIDEventRef e =
-            IOHIDEventCreateKeyboardEvent(kCFAllocatorDefault, mach_absolute_time(), PAGE_CONSUMER, keys[i].usage,
-                                          down, 0);
-        if (e) {
-            dispatch(sys, e, keys[i].name);
-            CFRelease(e);
-        }
+        send_key(sys, keys[i].usage, down, keys[i].name);
         SAY("surnia_hidd: %s %s\n", keys[i].name, down ? "down" : "up");
+    }
+    /* Menu: act on the press, so holding it does not repeat. */
+    if (!(before & MTS_BTN_MENU) && (now_b & MTS_BTN_MENU)) {
+        SAY("surnia_hidd: menu down\n");
+        start_action(sys, ACTION_MENU, "menu");
+    }
+    /* Back: short press = edge swipe, long press (>= 500 ms) = snapshot.
+     * Decided on release, so a long press fires when the key lifts. */
+    if (!(before & MTS_BTN_BACK) && (now_b & MTS_BTN_BACK)) {
+        back_down_ms = uptime_ms();
+        SAY("surnia_hidd: back down\n");
+    }
+    if ((before & MTS_BTN_BACK) && !(now_b & MTS_BTN_BACK)) {
+        unsigned held = uptime_ms() - back_down_ms;
+        SAY("surnia_hidd: back up after %u ms\n", held);
+        if (held >= 500u)
+            start_action(sys, ACTION_SNAPSHOT, "snapshot");
+        else if (fingers)
+            SAY("surnia_hidd: back swipe skipped, %u fingers down\n", fingers);
+        else
+            start_action(sys, ACTION_BACK, "back");
     }
 }
 
@@ -578,7 +696,7 @@ int main(void)
         }
         if (!have || r.seq != last.seq) {
             if (have)
-                send_buttons(sys, last.buttons, r.buttons);
+                send_buttons(sys, last.buttons, r.buttons, r.n);
             if (ready && r.max_x && r.max_y)
                 send_touches(sys, &r);
             last = r;
