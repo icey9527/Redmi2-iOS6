@@ -359,42 +359,40 @@ static void send_key(IOHIDEventSystemClientRef sys, uint16_t usage, Boolean down
 static IOHIDEventSystemClientRef action_sys;
 static volatile int action_kind; /* 0 idle, else ACTION_* */
 
-static void send_edge_swipe(IOHIDEventSystemClientRef sys)
+static void send_nav_back_tap(IOHIDEventSystemClientRef sys)
 {
-    /* Reserved slot 31 (index 32): real contacts use slots 0..9. */
-    const unsigned steps = 12;
-    for (unsigned i = 0; i <= steps; i++) {
-        float x = 0.01f + 0.44f * (float)i / (float)steps;
-        uint32_t mask = i == 0 ? (HID_RANGE | HID_TOUCH | HID_IDENTITY | HID_POSITION) : HID_POSITION;
-        AbsoluteTime now = mach_absolute_time();
-        IOHIDEventRef hand = IOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, now, TRANSDUCER_HAND, 0, 0, mask,
-                                                            0, 0, 0, 0, 0, 0, 1, 1, 0);
-        if (!hand)
-            return;
-        IOHIDEventRef e = IOHIDEventCreateDigitizerFingerEvent(kCFAllocatorDefault, now, 32, 33, mask, x, 0.5f, 0,
-                                                               0.5f, 0, 1, 1, 0);
-        if (e) {
-            IOHIDEventSetFloatValue(e, FIELD_DIGITIZER_MAJOR_RADIUS, 0.05f);
-            IOHIDEventAppendEvent(hand, e);
-            CFRelease(e);
-        }
-        dispatch(sys, hand, "back swipe");
-        CFRelease(hand);
-        usleep(20000);
-    }
+    /* iOS 6 has no system-wide left-edge pop gesture (added in iOS 7).
+     * Tap the standard top-left UINavigationBar back button area instead. */
+    const float x = 0.08f, y = 0.075f;
     AbsoluteTime now = mach_absolute_time();
-    uint32_t mask = HID_RANGE | HID_TOUCH | HID_IDENTITY;
-    IOHIDEventRef hand = IOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, now, TRANSDUCER_HAND, 0, 0, mask, 0, 0,
-                                                        0, 0, 0, 0, 0, 0, 0);
+    uint32_t mask = HID_RANGE | HID_TOUCH | HID_IDENTITY | HID_POSITION;
+    IOHIDEventRef hand = IOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, now, TRANSDUCER_HAND, 0, 0, mask,
+                                                        0, 0, 0, 0, 0, 0, 1, 1, 0);
     if (!hand)
         return;
-    IOHIDEventRef e = IOHIDEventCreateDigitizerFingerEvent(kCFAllocatorDefault, now, 32, 33, mask, 0.45f, 0.5f, 0,
-                                                           0, 0, 0, 0, 0);
+    IOHIDEventRef e = IOHIDEventCreateDigitizerFingerEvent(kCFAllocatorDefault, now, 32, 33, mask, x, y, 0,
+                                                           0.5f, 0, 1, 1, 0);
+    if (e) {
+        IOHIDEventSetFloatValue(e, FIELD_DIGITIZER_MAJOR_RADIUS, 0.05f);
+        IOHIDEventAppendEvent(hand, e);
+        CFRelease(e);
+    }
+    dispatch(sys, hand, "back tap");
+    CFRelease(hand);
+    usleep(50000);
+    now = mach_absolute_time();
+    mask = HID_RANGE | HID_TOUCH | HID_IDENTITY;
+    hand = IOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, now, TRANSDUCER_HAND, 0, 0, mask, 0, 0,
+                                          0, 0, 0, 0, 0, 0, 0);
+    if (!hand)
+        return;
+    e = IOHIDEventCreateDigitizerFingerEvent(kCFAllocatorDefault, now, 32, 33, mask, x, y, 0,
+                                             0, 0, 0, 0, 0);
     if (e) {
         IOHIDEventAppendEvent(hand, e);
         CFRelease(e);
     }
-    dispatch(sys, hand, "back swipe up");
+    dispatch(sys, hand, "back tap up");
     CFRelease(hand);
 }
 
@@ -412,11 +410,16 @@ static void *action_thread(void *arg)
                 usleep(120000);
         }
     } else if (kind == ACTION_BACK) {
-        send_edge_swipe(sys);
+        send_nav_back_tap(sys);
     } else if (kind == ACTION_SNAPSHOT) {
-        send_key(sys, 0x65, 1, "snapshot");
+        /* iOS 6 ignores consumer 0x65; use native Power+Home screenshot chord (<200 ms). */
+        send_key(sys, 0x30, 1, "snapshot (power)");
+        usleep(40000);
+        send_key(sys, 0x40, 1, "snapshot (home)");
         usleep(80000);
-        send_key(sys, 0x65, 0, "snapshot");
+        send_key(sys, 0x40, 0, "snapshot (home)");
+        usleep(40000);
+        send_key(sys, 0x30, 0, "snapshot (power)");
     }
     action_kind = 0;
     return 0;
