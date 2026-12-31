@@ -68,14 +68,14 @@ static void frame_loop(void *arg, int wait_result)
                     sensor_read(REAR_ADDR, 0x0100, &on);
 #ifdef WT88047
                     sensor_read(REAR_ADDR, 0x3018, &count);
-                    STEP("rear sensor: on %04x, 3018 %04x", on, count);
+                    IOLog("msmcam: rear sensor: on %04x, 3018 %04x\n", on, count);
 #else
                     sensor_read(REAR_ADDR, 0x0005, &count);
-                    STEP("rear sensor: on %04x, frames %04x", on, count);
+                    IOLog("msmcam: rear sensor: on %04x, frames %04x\n", on, count);
 #endif
                 }
-                STEP("no picture for 1.5 s: VFE %08x %08x; ISPIF %08x; decoder %08x, packets %u; PHY %08x", s0, s1,
-                     rd(ISPIF(0x21c)), rd(CSID(0x68)), rd(CSID(0x90)), rd(PHY(0x18c)));
+                IOLog("msmcam: no picture for 1.5s: VFE %08x %08x; ISPIF %08x; CSID %08x pkts=%u; PHY %08x\n", s0, s1,
+                      rd(ISPIF(0x21c)), rd(CSID(0x68)), rd(CSID(0x90)), rd(PHY(0x18c)));
             }
             continue;
         }
@@ -99,6 +99,11 @@ static void frame_loop(void *arg, int wait_result)
             cs.latest = (int)full;
             cs.when = mach_absolute_time();
             cs.seq++;
+            if (cs.seq == 1 || cs.seq == 30) {
+                const uint8_t *px = cs.va + full * cs.step;
+                IOLog("msmcam: frame %u done=%u px=%02x%02x%02x%02x %02x%02x%02x%02x\n",
+                      cs.seq, done, px[0], px[1], px[2], px[3], px[4], px[5], px[6], px[7]);
+            }
         }
         first = 0;
         lck_mtx_unlock(cs.spin);
