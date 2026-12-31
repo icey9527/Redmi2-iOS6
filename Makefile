@@ -301,7 +301,7 @@ $(OUT)/audio/imports.ld: $(AUDIO_OBJS) $(N94)/kernelcache.patched tools/kimports
 	$(PYTHON) -I tools/kimports.py $(N94)/kernelcache.patched $(OUT)/audio/undefined.txt \
 	    $(OUT)/audio/defined.txt $@ $(AUDIO_EXTRA) `cat $(OUT)/audio/fbsyms.args`
 $(OUT)/msmaudio.elf: $(AUDIO_OBJS) $(OUT)/audio/imports.ld $(KEXT_DIR)/kext.ld
-	$(CC) $(KEXT_CFLAGS) -static -Wl,--gc-sections -Wl,--defsym=KEXT_BASE=$(AUDIO_BASE) -T $(KEXT_DIR)/kext.ld \
+	$(CC) $(KEXT_CFLAGS) -static -Wl,--gc-sections -Wl,--undefined=hw_ready -Wl,--defsym=KEXT_BASE=$(AUDIO_BASE) -T $(KEXT_DIR)/kext.ld \
 	    -Wl,--no-warn-rwx-segments -Wl,--no-enum-size-warning -Wl,-Map=$(OUT)/msmaudio.map $(AUDIO_OBJS) \
 	    $(KEXT_LIBGCC) $(OUT)/audio/imports.ld -o $@
 $(OUT)/msmaudio.kext: $(OUT)/msmaudio.elf tools/mkkext.py

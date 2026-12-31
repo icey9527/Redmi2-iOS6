@@ -66,8 +66,11 @@ jobs:
             rm -f /tmp/zig.tar.xz
           fi
           TC_DIR=$(find /opt/ios-tc -maxdepth 2 -type d -name bin | head -1)
+          RES_DIR=$(clang -print-resource-dir)
+          ZIG_INC=$(find /opt/zig/lib/libc/include -maxdepth 1 -type d -name 'any-macos-any' | head -1)
           echo "TC_BIN=$TC_DIR" >> "$GITHUB_ENV"
-          echo "ZIG_INC=/opt/zig/lib/libc/include/any-darwin-any" >> "$GITHUB_ENV"
+          echo "RES_INC=$RES_DIR/include" >> "$GITHUB_ENV"
+          echo "ZIG_INC=$ZIG_INC" >> "$GITHUB_ENV"
 
       - name: Build WT88047 H2ISP.mediacapture
         run: |
@@ -78,7 +81,7 @@ jobs:
             VER_ARGS="-platform_version ios 6.0 6.0"
           fi
           mkdir -p out/h2isp dist
-          CC="clang -arch armv7 -target armv7-apple-ios6.0 -DWT88047 -O2 -Wall -Werror -std=gnu11 -fvisibility=hidden -fno-stack-protector -isystem $ZIG_INC -Ikext/msmio -Iuser/h2isp"
+          CC="clang --target=armv7-apple-ios9.0 -arch armv7 -mfpu=neon -mthumb -fno-optimize-sibling-calls -DWT88047 -O2 -Wall -Werror -std=gnu11 -fvisibility=hidden -fno-stack-protector -Wno-incompatible-sysroot -Wno-unused-command-line-argument -nostdinc -isystem $RES_INC -isystem $ZIG_INC -Ikext/msmio -Iuser/h2isp"
           for f in h2isp convert; do
             $CC -c "user/h2isp/$f.c" -o "out/h2isp/$f.o"
           done
