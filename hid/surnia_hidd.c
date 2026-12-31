@@ -363,7 +363,8 @@ static void send_nav_back_tap(IOHIDEventSystemClientRef sys)
 {
     /* iOS 6 has no system-wide left-edge pop gesture (added in iOS 7).
      * Tap the standard top-left UINavigationBar back button area instead. */
-    const float x = 0.08f, y = 0.075f;
+    const float x = 0.12f, y = 0.074f;
+    SAY("surnia_hidd: back tap 120,74\n");
     AbsoluteTime now = mach_absolute_time();
     uint32_t mask = HID_RANGE | HID_TOUCH | HID_IDENTITY | HID_POSITION;
     IOHIDEventRef hand = IOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, now, TRANSDUCER_HAND, 0, 0, mask,
@@ -379,7 +380,7 @@ static void send_nav_back_tap(IOHIDEventSystemClientRef sys)
     }
     dispatch(sys, hand, "back tap");
     CFRelease(hand);
-    usleep(50000);
+    usleep(80000);
     now = mach_absolute_time();
     mask = HID_RANGE | HID_TOUCH | HID_IDENTITY;
     hand = IOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, now, TRANSDUCER_HAND, 0, 0, mask, 0, 0,

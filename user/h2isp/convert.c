@@ -215,7 +215,15 @@ void rear_picture(struct tone *t, const uint8_t *raw, unsigned line, unsigned w,
     }
 }
 
-#define FLICKER 505u            /* lines in 1/120 s: lamps on 60 Hz do not flicker over whole numbers of it */
+#ifdef WT88047
+#define FLICKER   311u          /* OV8865 ~1248 lines/frame @ 30 fps */
+#define BASE_VTS  1248u
+#define MAX_LINES 1232u
+#else
+#define FLICKER   505u          /* lines in 1/120 s: lamps on 60 Hz do not flicker over whole numbers of it */
+#define BASE_VTS  2025u
+#define MAX_LINES 2010u
+#endif
 #define TARGET  180u            /* green above black, of 959; 135 was darker than Android's picture of the same room */
 
 int tone_next(struct tone *t, struct expo *e)
@@ -257,11 +265,11 @@ int tone_next(struct tone *t, struct expo *e)
     uint64_t have = (uint64_t)t->now.lines * t->now.gain;
     want = want > have * 3 ? have * 3 : want * 3 < have ? have / 3 : want;
     want = want < 4 * 32 ? 4 * 32 : want;
-    uint32_t lines, gain, frame = 2025;
-    if (want <= 2010u * 32) {
+    uint32_t lines, gain, frame = BASE_VTS;
+    if (want <= MAX_LINES * 32) {
         lines = (uint32_t)(want / 32);
-    } else if (want <= 2010u * 320 || t->slow <= 2025) {
-        lines = 2010;
+    } else if (want <= MAX_LINES * 320 || t->slow <= BASE_VTS) {
+        lines = MAX_LINES;
     } else {
         frame = t->slow;
         lines = frame - 15;
