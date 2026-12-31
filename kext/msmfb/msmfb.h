@@ -89,6 +89,7 @@ IOReturn fb_swap(struct clcd *c, const void *rec, uint32_t len);
 IOReturn fb_show_surface(struct clcd *c, uint32_t surface_id);
 void fb_print_regs(struct clcd *c);
 void fb_power_change(struct clcd *c, uint32_t state);
+void dsi_panel_power(int on);
 
 /* bl.c: the backlight. bl_power follows the display (off, or back on at the
  * last brightness); bl_brightness sets the level iOS asks for, 0..BL_MAX

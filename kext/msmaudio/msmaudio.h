@@ -43,6 +43,7 @@ void gpu_ramlog(const char *s);
  * the only RAM this kernel maps uncached when asked (patches/hooks/poolmap.s). */
 #define SOUND_RING_PHYS 0x9fff0000u
 #define MIC_RING_PHYS   0x9ffe0000u     /* and the 64 KB before it: the microphone's */
+extern volatile uint32_t mic_ring_phys; /* actual physical address of the input ring */
 /* kext/msmio (mic.c) sets it: told when the playback DMA has started (1) or stops (0). */
 extern void (*volatile mic_hook)(int on);
 #define MIC_HOOK_VOLUME 2               /* and when iOS has set mic_volume */

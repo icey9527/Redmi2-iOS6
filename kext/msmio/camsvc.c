@@ -18,7 +18,11 @@
 #define kIOMapCopybackCache 0x300u
 #endif
 #define FULL_BYTES (3u * 3200u * 1920u + 65536u)        /* three large pictures, in the graphics pool */
+#ifdef WT88047
+#define HALF_BYTES (NBUF * ((2040u * 1224u + 4095u) & ~4095u))
+#else
 #define HALF_BYTES (NBUF * ((1600u * 960u + 4095u) & ~4095u))
+#endif
 
 static struct {
     void *lock;            /* everything but the frame loop's own state */
@@ -62,8 +66,13 @@ static void frame_loop(void *arg, int wait_result)
                 uint16_t on = 0, count = 0;
                 if (cs.cam == CAM_REAR) {
                     sensor_read(REAR_ADDR, 0x0100, &on);
+#ifdef WT88047
+                    sensor_read(REAR_ADDR, 0x3018, &count);
+                    STEP("rear sensor: on %04x, 3018 %04x", on, count);
+#else
                     sensor_read(REAR_ADDR, 0x0005, &count);
                     STEP("rear sensor: on %04x, frames %04x", on, count);
+#endif
                 }
                 STEP("no picture for 1.5 s: VFE %08x %08x; ISPIF %08x; decoder %08x, packets %u; PHY %08x", s0, s1,
                      rd(ISPIF(0x21c)), rd(CSID(0x68)), rd(CSID(0x90)), rd(PHY(0x18c)));
@@ -105,9 +114,34 @@ static void sensor_power(int cam, int on)
     if (!on) {
         all_off();
         clocks_off();
+#ifdef WT88047
+        rpm_ldo(2, 1200000u, 0, 0);
+        rpm_ldo(10, 2800000u, 0, 0);
+#else
         rpm_ldo(10, 1800000u, 0, 0);
+#endif
         return;
     }
+#ifdef WT88047
+    if (cam != CAM_REAR)
+        return;
+    out(P_REAR_RESET, 0, 1);
+    rpm_ldo(6, 1800000u, 100u, 1);      /* dovdd 1.8V (shared: never turn off) */
+    rpm_ldo(17, 2850000u, 10u, 1);      /* avdd 2.85V (never turn off) */
+    rpm_ldo(2, 1200000u, 10u, 1);       /* dvdd 1.2V */
+    rpm_ldo(10, 2800000u, 10u, 1);      /* vaf 2.8V */
+    clocks_on();
+    if (rcg(0x52000, 1, 1, 3, 100))     /* MCLK0: GPLL0 800M * 3 / 100 = 24.0 MHz */
+        rcg(0x52000, 0, 0, 0, 0);
+    branch(0x52018, 1);
+    if (af_pwdm) {
+        wr(af_pwdm + 1, 2u);
+        wr(af_pwdm, 1u << 9);
+    }
+    out(P_REAR_PWDN, 1, 5);
+    out(P_REAR_RESET, 0, 5);
+    out(P_REAR_RESET, 1, 10);
+#else
     rpm_ldo(10, 1800000u, 100u, 1);     /* both sensors' digital supply */
     clocks_on();
     if (cam == CAM_REAR) {
@@ -131,6 +165,7 @@ static void sensor_power(int cam, int on)
         out(P_FRONT_RESET, 1, 1);
         out(P_FRONT_STANDBY, 0, 10);
     }
+#endif
 }
 
 /* Under cs.lock. */
@@ -160,14 +195,21 @@ static IOReturn cam_go(void *owner, int cam, int mode)
 {
     if (cs.owner && cs.owner != owner)
         return kIOReturnExclusiveAccess;
+#ifdef WT88047
+    if (cam != CAM_REAR || mode)
+        return kIOReturnUnsupported;
+#endif
     cam_stop();
+#ifndef WT88047
     if (cam == CAM_REAR && mode) {
         if (!cs.bo && !(cs.bo = gpu_bo_new(FULL_BYTES, MSM_BO_WC)))
             return kIOReturnNoMemory;
         cs.phys = cs.bo->phys;
         cs.va = (uint8_t *)cs.bo->va;
         cs.bytes = cs.bo->size;
-    } else {
+    } else
+#endif
+    {
         if (!cs.half)
             return kIOReturnNoMemory;
         cs.phys = cs.half_phys;
@@ -176,8 +218,13 @@ static IOReturn cam_go(void *owner, int cam, int mode)
     }
     cs.cam = cam;
     cs.mode = cam == CAM_REAR ? mode : 0;
+#ifdef WT88047
+    cs.line = 2040u;
+    cs.rows = 1224u;
+#else
     cs.line = cam == CAM_FRONT ? 1280u : mode ? 3200u : 1600u;
     cs.rows = cam == CAM_FRONT ? 480u : mode ? 1920u : 960u;
+#endif
     cs.step = (cs.line * cs.rows + 4095u) & ~4095u;
     cs.nbuf = cam == CAM_REAR && mode ? 3u : NBUF;
     cs.hw[0] = 0;
@@ -188,7 +235,9 @@ static IOReturn cam_go(void *owner, int cam, int mode)
     cap_unit = cam == CAM_FRONT;
     cs.owner = owner;           /* from here on cam_stop undoes it all */
     uint16_t id = 0;
-    int bad = cci_reset(cam == CAM_FRONT) || sensor_read(cam == CAM_FRONT ? FRONT_ADDR : REAR_ADDR, 0, &id) || cap_power(1);
+    int bad = cci_reset(cam == CAM_FRONT) ||
+              sensor_read(cam == CAM_FRONT ? FRONT_ADDR : REAR_ADDR, cam == CAM_FRONT ? 0u : REAR_ID_REG, &id) ||
+              cap_power(1);
     if (!bad) {
         cap_receiver();
         cap_writer(cs.line, cs.rows, buf_phys(0), buf_phys(1));
@@ -289,7 +338,11 @@ static IOReturn uc_method(struct camuc *u, uint32_t sel, struct camargs *a, void
     switch (sel) {
     case CAM_START:
         rc = in[0] > 1 || in[1] > 1 ? kIOReturnBadArgument : cam_go(u, (int)in[0], (int)in[1]);
+#ifdef WT88047
+        o[0] = 1632u;
+#else
         o[0] = cs.cam == CAM_FRONT ? 640u : cs.mode ? 2560u : 1280u;
+#endif
         o[1] = cs.rows;
         o[2] = cs.line;
         o[3] = cs.step;
@@ -309,7 +362,11 @@ static IOReturn uc_method(struct camuc *u, uint32_t sel, struct camargs *a, void
         break;
     case CAM_PATTERN:
         rc = cs.owner != u || cs.cam != CAM_REAR || in[0] > 4 ? kIOReturnBadArgument
+#ifdef WT88047
+                 : sensor_write8(REAR_ADDR, 0x5e00, in[0] ? 0x80u : 0u) ? kIOReturnIOError
+#else
                  : sensor_write8(REAR_ADDR, 0x0600, 0) || sensor_write8(REAR_ADDR, 0x0601, (uint8_t)in[0]) ? kIOReturnIOError
+#endif
                  : kIOReturnSuccess;
         break;
     case CAM_INFO:

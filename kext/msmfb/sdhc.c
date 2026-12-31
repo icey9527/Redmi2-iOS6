@@ -397,7 +397,10 @@ static int wait_ready(struct sdhc *h)
         uint32_t st = 0;
         if (!status(h, &st) && (st & R1_READY_FOR_DATA) && R1_STATE(st) == R1_STATE_TRAN)
             return 0;
-        IOSleep(1);
+        if (i < 5)
+            IODelay(100);
+        else
+            IOSleep(1);
     }
     return -1;
 }

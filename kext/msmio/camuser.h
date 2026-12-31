@@ -23,5 +23,9 @@ enum {
 /* Memory type 0: all buffers, one after another. Front: UYVY. Rear: raw Bayer,
  * ten bits: four high bytes, then their low bits in a fifth. */
 #define CAM_MAP_OPTIONS 0x301u          /* IOConnectMapMemory: anywhere, cached (the caller's cache mode counts) */
+#ifdef WT88047
+#define CAM_LINES_PER_S 37450u          /* rear (OV8865): ~26.7 us a line */
+#else
 #define CAM_LINES_PER_S 60612u          /* rear: a line is 16.5 us */
+#endif
 #endif

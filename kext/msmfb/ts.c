@@ -181,14 +181,6 @@ static int ts_bringup(struct mts *t)
 
 static void ts_log(struct ts_state *s, unsigned before)
 {
-    if (s->n == before || (s->logged >= 64 && (s->logged & 255u)))
-        goto count;
-    if (s->n)
-        LOG("report %u: %u contact%s, slot %u at %u,%u z %u", s->seq, s->n,
-            s->n == 1 ? "" : "s", s->c[0].slot, s->c[0].x, s->c[0].y, s->c[0].z);
-    else
-        LOG("report %u: released", s->seq);
-count:
     if (s->n != before)
         s->logged++;
 }
@@ -265,7 +257,13 @@ static void bl_apply(uint8_t v)
 void bl_power(int on)
 {
     bl_disp_on = on ? 1 : 0;
-    bl_apply(bl_disp_on ? (bl_cur ? bl_cur : 255u) : 0u);
+    if (bl_disp_on) {
+        dsi_panel_power(1);
+        bl_apply(bl_cur ? bl_cur : 255u);
+    } else {
+        bl_apply(0u);
+        dsi_panel_power(0);
+    }
     IOLog("msmbl: power %d\n", bl_disp_on);
 }
 
@@ -276,6 +274,7 @@ int bl_brightness(uint32_t v)
     if (v) {
         bl_cur = (uint8_t)v;
         bl_disp_on = 1;
+        dsi_panel_power(1);
     } else {
         bl_disp_on = 0;
     }
@@ -398,7 +397,6 @@ static void poll_buttons(struct ts_state *s)
         bl_power(1);
     }
     lck_mtx_lock(s->lock);
-    LOG("buttons %02x -> %02x", s->buttons, b);
     s->buttons = b;
     push_report(s);
     lck_mtx_unlock(s->lock);

@@ -60,8 +60,8 @@ uint32_t pil_call(uint32_t cmd, uint32_t arginfo, uint32_t a, uint32_t b, uint32
 }
 
 /* Legacy buffered SCM call (32-bit TZ.BF.2.2 fallback): SCM_SVC_PIL = 2 */
-static uint32_t pil_legacy_call(uint32_t cmd, uint32_t a0, uint32_t a1, uint32_t a2, unsigned nargs,
-                                uint32_t *out_r0, uint32_t *out_resp)
+uint32_t pil_legacy_call(uint32_t cmd, uint32_t a0, uint32_t a1, uint32_t a2, unsigned nargs,
+                         uint32_t *out_r0, uint32_t *out_resp)
 {
     static volatile uint32_t blk[12] __attribute__((aligned(64)));
     static volatile uint32_t ctx;

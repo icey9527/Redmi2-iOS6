@@ -621,6 +621,83 @@ IOReturn fb_show_surface(struct clcd *c, uint32_t surface_id)
     return r;
 }
 
+static void *dsi_lock;
+static uint8_t *dsi_cmd_va;
+static uint32_t dsi_cmd_phys;
+static int dsi_panel_on = 1;
+static int dsi_err_logged;
+
+static int dsi_send_dcs0(uint8_t cmd)
+{
+    if (!dsi_cmd_va || (msm_readl(GCC_MDSS_AHB_CBCR) & GCC_CBCR_CLK_OFF))
+        return -1;
+    uint32_t ctrl = msm_readl(DSI0_CTRL);
+    if (!(ctrl & 1u))
+        return -1;
+    for (int i = 0; i < 2000 && (msm_readl(DSI0_STATUS0) & 1u); i++)
+        IODelay(10);
+
+    dsi_cmd_va[0] = cmd;
+    dsi_cmd_va[1] = 0x00u;
+    dsi_cmd_va[2] = 0x05u;  /* VC=0, DT=0x05 (MIPI DCS short write, 0 params) */
+    dsi_cmd_va[3] = 0x80u;  /* embedded DMA: last packet */
+    flush_dcache((uint32_t)(uintptr_t)dsi_cmd_va, 64u, 0);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    uint32_t dma_ctrl = msm_readl(DSI0_CMD_DMA_CTRL);
+    uint32_t trig_ctrl = msm_readl(DSI0_TRIG_CTRL);
+    msm_writel((msm_readl(DSI0_INTR_CTRL) & 0xAAAAAAAAu) | 1u, DSI0_INTR_CTRL);
+    if (!(ctrl & 4u))
+        msm_writel(ctrl | 4u, DSI0_CTRL);               /* CMD_MODE_EN */
+    msm_writel((trig_ctrl & ~7u) | 4u, DSI0_TRIG_CTRL); /* DMA_TRIGGER = SW */
+    msm_writel((dma_ctrl & ~(1u << 31)) | (1u << 28) | (1u << 26), DSI0_CMD_DMA_CTRL);
+    msm_writel(dsi_cmd_phys, DSI0_DMA_BASE);
+    msm_writel(4u, DSI0_DMA_LEN);
+    msm_writel(1u, DSI0_TRIG_DMA);
+
+    int done = 0;
+    for (int i = 0; i < 5000; i++) {
+        if (msm_readl(DSI0_INTR_CTRL) & 1u) {
+            done = 1;
+            break;
+        }
+        IODelay(10);
+    }
+    msm_writel((msm_readl(DSI0_INTR_CTRL) & 0xAAAAAAAAu) | 1u, DSI0_INTR_CTRL);
+    msm_writel(dma_ctrl, DSI0_CMD_DMA_CTRL);
+    msm_writel(trig_ctrl, DSI0_TRIG_CTRL);
+    if (!(ctrl & 4u))
+        msm_writel(ctrl, DSI0_CTRL);
+    if (!done && !dsi_err_logged) {
+        dsi_err_logged = 1;
+        IOLog("msmfb: DSI0 DCS %02x timeout (status %08x)\n", cmd, msm_readl(DSI0_STATUS0));
+    }
+    return done ? 0 : -1;
+}
+
+void dsi_panel_power(int on)
+{
+    if (!dsi_lock || !dsi_cmd_va)
+        return;
+    lck_mtx_lock(dsi_lock);
+    on = on ? 1 : 0;
+    if (on != dsi_panel_on) {
+        if (on) {
+            dsi_send_dcs0(0x11u);   /* Sleep Out */
+            IOSleep(120);
+            dsi_send_dcs0(0x29u);   /* Display On */
+            IOSleep(60);            /* let first wake frame land before backlight glows */
+        } else {
+            dsi_send_dcs0(0x28u);   /* Display Off */
+            IOSleep(20);
+            dsi_send_dcs0(0x10u);   /* Sleep In */
+            IOSleep(120);
+        }
+        dsi_panel_on = on;
+    }
+    lck_mtx_unlock(dsi_lock);
+}
+
 /* RequestPowerChange from IOMobileFramebuffer: logged with how far the
  * swaps had got, so the log shows whether a black screen is iOS turning the
  * display off (run 68: SpringBoard alive, swaps stopped). */
@@ -628,8 +705,6 @@ void fb_power_change(struct clcd *c, uint32_t state)
 {
     struct fbdev *d = &c->d;
     IOLog("msmfb: RequestPowerChange %u -> %u\n", d->power_state, state);
-    /* The backlight follows the display (bl.c); the panel keeps scanning
-     * out (TODO(display power) there). */
     if ((state != 0) != (d->power_state != 0) || !d->power_known) {
         lck_mtx_lock(d->lock);
         bl_power(state != 0);
@@ -855,6 +930,8 @@ __attribute__((optimize("Os"))) static int hw_init(struct clcd *c)
     }
     d->front = -1;
     scan_dev = d;
+    dsi_lock = IOLockAlloc();
+    dsi_cmd_va = (uint8_t *)IOMallocContiguous(4096u, 4096u, &dsi_cmd_phys);
     nanoseconds_to_absolutetime(FRAME_NS, &d->period);
     probe_frame_counter(d);
 

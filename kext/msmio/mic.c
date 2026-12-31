@@ -118,7 +118,11 @@ static void analog(int on)
         abits(0xf140, 0x80, 0);                 /* mic bias */
         return;
     }
+#ifdef WT88047
+    abits(0xf141, 0xf8, 24u << 3);              /* MICB_1_VAL: 2.8 V (WT88047 qcom,micbias-lvl) */
+#else
     abits(0xf141, 0xf8, 4u << 3);               /* MICB_1_VAL: 1.8 V */
+#endif
     abits(0xf140, 0x40, 0);                     /* MICB_1_EN: external capacitor */
     abits(0xf140, 0x80, 0x80);
     abits(0xf142, 0x60, 0x60);                  /* MICB_1_CTL: precharge, briefly */
@@ -147,7 +151,7 @@ static void hook(int on)
     }
     if (on) {
         R(lpaif, WRDMA) = 0;
-        R(lpaif, WRDMA + 0x4) = MIC_RING_PHYS;
+        R(lpaif, WRDMA + 0x4) = mic_ring_phys ? mic_ring_phys : MIC_RING_PHYS;
         R(lpaif, WRDMA + 0x8) = RING_BYTES / 4 - 1;
         R(lpaif, WRDMA + 0x10) = 0x1000 / 4 - 1;
         R(lpaif, WRDMA) = WRDMA_CFG;
@@ -218,9 +222,15 @@ static void mic_thread(void *arg, int wait_result)
 static void mic_setup(void *arg, int wait_result)
 {
     void *md = 0, *map = 0;
-    if (mem_size > IOS_HIGH_MAX)        /* the ring's RAM is iOS's then: audio.c gives iOS a silent input */
+    /* The audio kext runs LPASS's clocks and sets its routing; nothing in LPASS may be
+     * touched before that. */
+    for (int i = 0; i < 600 && (!hw_ready() || !mic_ring_phys); i++)
+        IOSleep(100);
+    if (!hw_ready() || !mic_ring_phys) {
+        LOG("the sound hardware never came up: no microphone");
         return;
-    md = IOMemoryDescriptor_withPhysicalAddress(MIC_RING_PHYS, RING_BYTES, kIODirectionInOut);
+    }
+    md = IOMemoryDescriptor_withPhysicalAddress(mic_ring_phys, RING_BYTES, kIODirectionInOut);
     map = md ? IOMemoryDescriptor_map(md, 1u | kIOMapWriteCombineCache) : 0;
     ring = map ? (volatile int16_t *)IOMemoryMap_getVirtualAddress(map) : 0;
     lock = IOLockAlloc();
@@ -228,14 +238,6 @@ static void mic_setup(void *arg, int wait_result)
         return;
     for (uint32_t i = 0; i < RING_BYTES / 2; i++)
         ring[i] = 0;
-    /* The audio kext runs LPASS's clocks and sets its routing; nothing in LPASS may be
-     * touched before that. */
-    for (int i = 0; i < 600 && !hw_ready(); i++)
-        IOSleep(100);
-    if (!hw_ready()) {
-        LOG("the sound hardware never came up: no microphone");
-        return;
-    }
     gcc = (volatile uint32_t *)ml_io_map(GCC_BASE + 0x1c000u, 0x1000u);
     lpaif = (volatile uint32_t *)ml_io_map(0x07708000u, 0x10000u);
     cdc = (volatile uint32_t *)ml_io_map(0x0771c000u, 0x1000u);

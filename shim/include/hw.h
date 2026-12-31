@@ -13,6 +13,8 @@ void mdelay(uint32_t ms);
 
 /* ---- TrustZone's firmware loader service (wcnss.c) ---- */
 uint32_t pil_call(uint32_t cmd, uint32_t arginfo, uint32_t a, uint32_t b, uint32_t c);
+uint32_t pil_legacy_call(uint32_t cmd, uint32_t a0, uint32_t a1, uint32_t a2, unsigned nargs,
+                         uint32_t *out_r0, uint32_t *out_resp);
 
 /* ---- SPMI PMIC arbiter v2 ---- */
 #define SPMI_OK            0

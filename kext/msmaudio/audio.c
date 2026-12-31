@@ -65,6 +65,7 @@ enum {
                                        * stream size of 0") */
 void (*volatile mic_hook)(int on);
 volatile uint32_t mic_volume = MIC_VOLUME_0DB + 18u;    /* the input volume iOS set */
+volatile uint32_t mic_ring_phys;                        /* physical address of input ring */
 #define TERMINAL_SPEAKER 0x0301u      /* USB audio terminal types, as IOAudioFamily uses */
 #define TERMINAL_MIC     0x0201u
 #define TRANSPORT_BUILTIN 0x626c746eu /* 'bltn' */
@@ -924,8 +925,22 @@ static int ma_start(struct msmaudio *d, void *provider)
         d->ring = IOBufferMemoryDescriptor_withOptions(kIOMemoryKernelUserShared | kIODirectionInOut, RING_BYTES, 4096);
         d->ring_va = d->ring ? IOBufferMemoryDescriptor_getBytesNoCopy(d->ring) : 0;
     }
-    d->inring = own ? IOMemoryDescriptor_withPhysicalAddress(MIC_RING_PHYS, RING_BYTES, kIODirectionInOut)
-                    : IOBufferMemoryDescriptor_withOptions(kIOMemoryKernelUserShared | kIODirectionInOut, RING_BYTES, 4096);
+    void *inring_va = 0;
+    uint32_t inring_phys = 0;
+    if (own) {
+        inring_phys = MIC_RING_PHYS;
+        d->inring = IOMemoryDescriptor_withPhysicalAddress(inring_phys, RING_BYTES, kIODirectionInOut);
+    } else {
+        inring_va = IOMallocContiguous(RING_BYTES, 4096, &inring_phys);
+        if (inring_va)
+            d->inring = IOMemoryDescriptor_withPhysicalAddress(inring_phys, RING_BYTES, kIODirectionInOut);
+        if (!d->inring) {
+            inring_phys = 0;
+            d->inring = IOBufferMemoryDescriptor_withOptions(kIOMemoryKernelUserShared | kIODirectionInOut, RING_BYTES, 4096);
+        }
+    }
+    if (!mic_ring_phys && inring_phys)
+        mic_ring_phys = inring_phys;
     d->uid = "Codec";
     if (!d->ring || !d->ring_va || !d->inring || !publish(d)) {
         IOLog("MSMAudio: no memory\n");
@@ -939,8 +954,14 @@ static int ma_start(struct msmaudio *d, void *provider)
         d->ring_map = IOMemoryDescriptor_map(d->ring, 1u /* kIOMapAnywhere */ | kIOMapWriteCombineCache);
         d->ring_wc = d->ring_map ? (int16_t *)IOMemoryMap_getVirtualAddress(d->ring_map) : 0;
     }
-    if (!own)
-        bzero(IOBufferMemoryDescriptor_getBytesNoCopy(d->inring), RING_BYTES);
+    if (!own) {
+        if (inring_va) {
+            bzero(inring_va, RING_BYTES);
+            flush_dcache((uint32_t)inring_va, RING_BYTES, 0);
+        } else {
+            bzero(IOBufferMemoryDescriptor_getBytesNoCopy(d->inring), RING_BYTES);
+        }
+    }
     uint64_t ns = (uint64_t)RING_FRAMES * 1000000000u / RATE;
     nanoseconds_to_absolutetime(ns, &d->period);
     /* IOAudio2Device::start: the status block, then registerService. */

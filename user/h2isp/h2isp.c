@@ -86,6 +86,18 @@ extern kern_return_t IOServiceOpen(mach_port_t, task_port_t, uint32_t, mach_port
 extern kern_return_t IOConnectCallScalarMethod(mach_port_t, uint32_t, const uint64_t *, uint32_t, uint64_t *, uint32_t *);
 extern kern_return_t IOConnectMapMemory(mach_port_t, uint32_t, task_port_t, vm_address_t *, vm_size_t *, uint32_t);
 
+#ifdef WT88047
+#define REAR_SENSOR_ID  0x8865
+#define REAR_WIDTH      1632
+#define REAR_HEIGHT     1224
+#define NUM_CAMS        1
+#else
+#define REAR_SENSOR_ID  0x5e20
+#define REAR_WIDTH      1280
+#define REAR_HEIGHT     960
+#define NUM_CAMS        2
+#endif
+
 enum { ERR_NOTFOUND = -12784, ERR_INVALID = -12785, ERR_PARAM = -12780, ERR_START = -12786 };
 #define F420 0x34323066u        /* '420f' */
 
@@ -162,7 +174,7 @@ static CFDictionaryRef metadata(const struct stream *s, const struct tone *t)
     CFDictionarySetValue(m, kFigCaptureStreamMetadata_AELimitsReached, kCFBooleanFalse);
     put(m, kFigCaptureStreamMetadata_ExposureTime, num(lines / CAM_LINES_PER_S));
     put(m, kFigCaptureStreamMetadata_AGC, num(gain * 256));
-    put(m, kFigCaptureStreamMetadata_SensorID, num(s->cam == CAM_REAR ? 0x5e20 : 0x2280));
+    put(m, kFigCaptureStreamMetadata_SensorID, num(s->cam == CAM_REAR ? REAR_SENSOR_ID : 0x2280));
     return m;
 }
 
@@ -482,7 +494,7 @@ static OSStatus stream_copy(CMBaseObjectRef obj, CFStringRef key, CFAllocatorRef
         v = stream_supported();
     else if (IS(kFigCaptureStreamProperty_ModuleInfo)) {
         CFMutableDictionaryRef m = dict();
-        put(m, kFigCapturePropertyValue_SensorID, num(s->cam == CAM_REAR ? 0x5e20 : 0x2280));
+        put(m, kFigCapturePropertyValue_SensorID, num(s->cam == CAM_REAR ? REAR_SENSOR_ID : 0x2280));
         put(m, kFigCapturePropertyValue_ModuleIntegratorInfo, num(0));
         v = m;
     } else if (IS(kFigCaptureStreamProperty_AdditionalPTSOffset)) {
@@ -839,8 +851,8 @@ static CMBaseObjectRef stream_new(int cam)
     memset(s, 0, sizeof *s);
     s->self = obj;
     s->cam = cam;
-    s->w = cam == CAM_FRONT ? 640 : 1280;
-    s->h = cam == CAM_FRONT ? 480 : 960;
+    s->w = cam == CAM_FRONT ? 640 : REAR_WIDTH;
+    s->h = cam == CAM_FRONT ? 480 : REAR_HEIGHT;
     s->max_rate = 30;
     s->min_rate = 15;
     pthread_mutex_init(&s->lock, NULL);
@@ -875,8 +887,8 @@ OSStatus H2ISPCaptureDeviceCreate(CFAllocatorRef alloc, uint32_t zero, CMBaseObj
     if (kr)
         return ERR_NOTFOUND;
     CFMutableArrayRef list = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-    for (int cam = 0; cam < 2; cam++) {
-        CMBaseObjectRef s = o[cam] == (cam == CAM_REAR ? 0x5e20 : 0x2280) ? stream_new(cam) : NULL;
+    for (int cam = 0; cam < NUM_CAMS; cam++) {
+        CMBaseObjectRef s = o[cam] == (cam == CAM_REAR ? REAR_SENSOR_ID : 0x2280) ? stream_new(cam) : NULL;
         if (s) {
             CFArrayAppendValue(list, s);
             CFRelease(s);

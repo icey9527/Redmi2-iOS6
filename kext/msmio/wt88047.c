@@ -44,6 +44,7 @@ static void pon_arm_shutdown(void);
 
 static int wt_halt_restart(void *self, unsigned int type)
 {
+    IOLog("msmwt: ENTER halt type=%u\n", type);
     (void)self;
     /* Drop LCD backlight immediately as visual proof haltRestart was entered. */
     spmi_write(PM8916_SID_0, 0xA346u, 0u);
@@ -70,6 +71,18 @@ static int wt_halt_restart(void *self, unsigned int type)
     return prev_halt ? prev_halt(self, type) : -1;
 }
 
+static int wait_mask(volatile uint32_t *r, uint32_t mask, uint32_t want)
+{
+    for (int i = 0; i < 2000; i++) {
+        uint32_t v = *r;
+        __asm__ volatile("dsb sy" ::: "memory");
+        if ((v & mask) == want)
+            return 0;
+        IODelay(10);
+    }
+    return -1;
+}
+#ifndef WT88047
 /* ---- 2. WT88047 Camera CCI Probe ---- */
 #define LOG(fmt, ...) IOLog("msmcam: " fmt "\n", ##__VA_ARGS__)
 
@@ -94,16 +107,6 @@ static void gpio_out(unsigned n, int v, unsigned ms)
     wr(PIN(n, 0), 1u << 9);
     if (ms)
         IOSleep(ms);
-}
-
-static int wait_mask(volatile uint32_t *r, uint32_t mask, uint32_t want)
-{
-    for (int i = 0; i < 2000; i++) {
-        if ((rd(r) & mask) == want)
-            return 0;
-        IODelay(10);
-    }
-    return -1;
 }
 
 static int clk_branch(uint32_t off, int on)
@@ -212,6 +215,8 @@ __attribute__((unused)) static int cci_read8(uint8_t addr7, uint8_t reg, uint16_
     return 0;
 }
 
+#endif
+
 static uint8_t pon_rev;
 
 static void pon_arm_shutdown(void)
@@ -232,10 +237,32 @@ static void pon_arm_shutdown(void)
     }
 }
 
+#ifndef WT88047
 static int ldo_on(unsigned n)
 {
     uint8_t v = 0;
     return spmi_read(PM8916_SID_1, (uint16_t)(0x4008u + 0x100u * (n - 1u)), &v) ? -1 : (v >> 7);
+}
+#endif
+
+static int s2_step(volatile uint32_t *saw, uint8_t want)
+{
+    uint8_t cur = 0;
+    if (want < 0x38u || want > 0x40u)
+        return -1;
+    if (spmi_read(PM8916_SID_1, 0x1741u, &cur) != 0)
+        return -1;
+    while (cur != want) {
+        uint8_t next = (cur < want) ? (uint8_t)(cur + 1u) : (uint8_t)(cur - 1u);
+        saw[0x1c / 4] = (saw[0x1c / 4] & ~0x700ffu) | next;
+        __asm__ volatile("dsb sy" ::: "memory");
+        IODelay(200);
+        uint8_t now = 0;
+        if (spmi_read(PM8916_SID_1, 0x1741u, &now) != 0 || now != next)
+            return -1;
+        cur = now;
+    }
+    return 0;
 }
 
 static void wt_thread(void *arg, int wr_res)
@@ -258,27 +285,36 @@ static void wt_thread(void *arg, int wr_res)
                 prev_halt = vt[0x374u / 4u];
                 vt[0x374u / 4u] = wt_halt_restart;
                 __asm__ volatile("dsb sy" ::: "memory");
-                IOLog("msmwt: PE halt hooked pe=%08x vt=%08x prev=%08x pon_rev=%u ctl=%02x/%02x\n",
+                IOLog("msmwt: PE halt hooked pe=%08x vt=%08x prev=%08x now=%08x pon_rev=%u ctl=%02x/%02x\n",
                       (uint32_t)(uintptr_t)pe, (uint32_t)(uintptr_t)vt, (uint32_t)(uintptr_t)prev_halt,
-                      pon_rev, c1, c2);
+                      (uint32_t)(uintptr_t)vt[0x374u / 4u], pon_rev, c1, c2);
             }
         } else {
             IOLog("msmwt: gPlatformExpert is null\n");
         }
     }
     /* Safe screen-aware DVFS: 998.4 MHz (a53pll) when awake, 400 MHz (GPLL0/2) when asleep.
-     * Keep S2 at 0x40 (1.15V) for zero undervolt risk until standby stability is verified. */
+     * Optional SAW2 S2 stepping (0x40=1.15V <-> 0x38=1.05V) gated by boot-arg dvfs_svs=1. */
     volatile uint32_t *apcs = (volatile uint32_t *)ml_io_map(0x0b011000u, 0x1000u);
     volatile uint32_t *pll = (volatile uint32_t *)ml_io_map(0x0b016000u, 0x1000u);
+    volatile uint32_t *saw = (volatile uint32_t *)ml_io_map(0x0b012000u, 0x1000u);
     uint8_t s2 = 0;
     spmi_read(PM8916_SID_1, 0x1741u, &s2);
+    uint32_t saw_ver = saw ? saw[0xfd0 / 4] : 0;
+    if (saw)
+        IOLog("msmdvfs: saw ver=%08x cfg=%08x ctl=%08x vctl=%08x s2=%02x\n",
+              saw_ver, saw[0x08 / 4], saw[0x14 / 4], saw[0x1c / 4], s2);
     int dvfs_ok = 0;
     if (apcs && pll) {
         uint32_t m0 = apcs[0x54 / 4], l0 = pll[1] & 0x3ffu;
         dvfs_ok = (((m0 >> 8) & 7u) == 5u && l0 == 52u);
         IOLog("msmdvfs: active s2=%02x mux=%08x L=%u ok=%d (400<->998MHz)\n", s2, m0, l0, dvfs_ok);
     }
+    int svs_want = 0;
+    PE_parse_boot_argn("dvfs_svs", &svs_want, sizeof(svs_want));
+    int svs_ok = (svs_want && saw && saw_ver == 0x30000000u && s2 == 0x40u);
 
+#ifndef WT88047
     /* Probe WT88047 cameras (read-only chip-id check, then power pins back down). */
     cci = (volatile uint32_t *)ml_io_map(0x01b0c000u, 0x1000u);
     gcc = (volatile uint32_t *)ml_io_map(GCC_BASE + 0x4e000u, 0xd000u);
@@ -387,20 +423,27 @@ static void wt_thread(void *arg, int wr_res)
     IOLog("%s\n", front_rep);
     if (g120) { g120[1] = 0u; g120[0] = 1u << 9; }
 
-    /* Turn camera clocks back off until capture driver uses them */
+    /* Turn camera clocks and probe-only L2/L10 rails back off to save standby power. */
     clk_branch(0x52018, 0);
     clk_branch(0x53018, 0);
     clk_branch(0x51018, 0);
     clk_branch(0x5101c, 0);
     clk_branch(0x56004, 0);
     clk_branch(0x5a014, 0);
+    rpm_ldo(2, 1200000u, 10u, 0);
+    rpm_ldo(10, 2800000u, 10u, 0);
+#endif
 
     /* Keep thread alive for debounced screen-aware 400<->998 MHz DVFS + summary repeat. */
     int low_freq = 0, off_streak = 0;
     for (unsigned n = 0;; n++) {
-        IOSleep(500);
+        IOSleep(low_freq ? 2000 : 500);
+#ifndef WT88047
         if (n == 20)
             IOLog("%s\n", front_rep);
+#else
+        (void)n;
+#endif
         if (dvfs_ok) {
             uint8_t mpp4 = 0x80u;
             if (spmi_read(PM8916_SID_0, 0xA346u, &mpp4) == 0) {
@@ -409,14 +452,27 @@ static void wt_thread(void *arg, int wr_res)
                 int want_low = (off_streak >= 2); /* require 1s sustained screen-off before 400 MHz */
                 if (want_low != low_freq) {
                     if (want_low) {
+                        /* Down: lower frequency FIRST, then step S2 down to 1.05V (0x38). */
                         apcs[0x54 / 4] = (apcs[0x54 / 4] & ~0x71fu) | (4u << 8) | 3u;
+                        apcs[0x50 / 4] |= 1u;
+                        wait_mask(&apcs[0x50 / 4], 1u, 0);
+                        if (svs_ok && s2_step(saw, 0x38u) != 0)
+                            svs_ok = 0;
+                        low_freq = 1;
                     } else {
+                        /* Up: raise S2 to 1.15V (0x40) FIRST; only boost clock if confirmed. */
+                        if (svs_ok && s2_step(saw, 0x40u) != 0) {
+                            svs_ok = 0;
+                            dvfs_ok = 0;
+                            IOLog("msmdvfs: S2 raise failed, holding 400 MHz\n");
+                            continue;
+                        }
                         apcs[0x54 / 4] = (apcs[0x54 / 4] & ~0x71fu) | (5u << 8) | 1u;
+                        apcs[0x50 / 4] |= 1u;
+                        wait_mask(&apcs[0x50 / 4], 1u, 0);
+                        low_freq = 0;
                     }
-                    apcs[0x50 / 4] |= 1u;
-                    wait_mask(&apcs[0x50 / 4], 1u, 0);
-                    low_freq = want_low;
-                    IOLog("msmdvfs: %s MHz (bl=%02x)\n", low_freq ? "400" : "998", mpp4);
+                    IOLog("msmdvfs: %s MHz (bl=%02x svs=%d)\n", low_freq ? "400" : "998", mpp4, svs_ok);
                 }
             }
         }
@@ -425,12 +481,23 @@ static void wt_thread(void *arg, int wr_res)
 
 static void kext_init(void)
 {
+    vib_meta_init();
+#ifdef WT88047
+    cam_meta_init();
+    mic_start();
+#endif
     void *th = 0;
     if (kernel_thread_start(wt_thread, 0, &th) == 0)
         thread_deallocate(th);
 }
 
-static void kext_fini(void) {}
+static void kext_fini(void)
+{
+#ifdef WT88047
+    cam_meta_fini();
+#endif
+    vib_meta_fini();
+}
 
 __attribute__((used, section(".mod_init_func"))) static void (*const init_fn)(void) = kext_init;
 __attribute__((used, section(".mod_term_func"))) static void (*const term_fn)(void) = kext_fini;

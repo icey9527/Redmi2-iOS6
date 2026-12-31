@@ -22,6 +22,7 @@ struct window {
 
 static struct window windows[] = {
     { MDP_BASE, 0x6B000u, 1, "MDP", 0 },                       /* .. INTF1 + 0x800 */
+    { DSI0_BASE, 0x1000u, 1, "DSI0", 0 },                      /* MDSS DSI0 host */
     { GCC_BASE + 0x4D000u, 0x1000u, 0, "GCC MDSS", 0 },          /* MDSS branch status */
     { GCC_BASE + 0x42000u, 0x2000u, 1, "GCC SDCC", 0 },          /* SDCC1/2 BCR, RCG, branches */
     { TLMM_BASE + 0x1000u * SURNIA_SD_CD_GPIO, 0x1000u, 1, "TLMM cd", 0 },

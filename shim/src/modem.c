@@ -158,10 +158,12 @@ static int start(const struct payload *pl)
     copy_blocks(MBA_MEM, (uint32_t)(uintptr_t)mba.data, mba.size);
     copy_blocks(META_MEM, (uint32_t)(uintptr_t)mdt.data, mdt.size);
 
-    uint32_t r = pil_call(0xau, 2u, 1, 0, 0);           /* TZ: modem reset on, off */
+    uint32_t lr0_1 = 0, resp1 = 0, lr0_2 = 0, resp2 = 0;
+    uint32_t r = pil_legacy_call(10u, 1u, 0, 0, 1u, &lr0_1, &resp1); /* TZ: modem reset on, off */
     mdelay(1);
-    uint32_t r2 = pil_call(0xau, 2u, 0, 0, 0);
-    klog(r | r2 ? CON_BAD : CON_NORMAL, "modem: TZ reset %x %x\n", r, r2);
+    uint32_t r2 = pil_legacy_call(10u, 0u, 0, 0, 1u, &lr0_2, &resp2);
+    klog((r | r2) ? CON_BAD : CON_NORMAL, "modem: TZ reset leg %x(%x:%x) %x(%x:%x)\n",
+         r, lr0_1, resp1, r2, lr0_2, resp2);
     if (r | r2)
         return -4;
     udelay(200);
@@ -215,9 +217,10 @@ int modem_start(const struct payload *pl)
     if (!pl)
         return -1;
     int rc = start(pl);
-    if (rc <= -5)
-        pil_call(0xau, 2u, 1, 0, 0);                    /* back into reset */
-    else if (!rc)
+    if (rc <= -5) {
+        uint32_t lr0 = 0, lresp = 0;
+        pil_legacy_call(10u, 1u, 0, 0, 1u, &lr0, &lresp); /* back into reset */
+    } else if (!rc)
         writel(MODEM_STARTED_MAGIC, MODEM_STARTED);
     klog(rc ? CON_BAD : CON_GOOD, "modem: %s (%d) after %u ms\n", rc ? "not started" : "running", rc,
          ((uint32_t)timer_us() - t) / 1000u);

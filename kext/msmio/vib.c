@@ -50,8 +50,7 @@ static void vib_thread(void *arg, int wait_result)
         struct vib_plan p = plan;           /* 260 bytes; the thread's stack is 16 KB */
         int on = 0;
         uint32_t total = 0;
-        if (vib_moves(&p) && runs++ < 8)
-            IOLog("msmvib: %u steps, first %u%% for %u ms%s\n", p.n, p.step[0].on, p.step[0].ms, p.repeat ? ", repeating" : "");
+        runs++;
         do {
             for (unsigned i = 0; i < p.n && seen == gen; i++) {
                 uint32_t strength = p.step[i].on, ms = p.step[i].ms;
@@ -158,6 +157,7 @@ static int vib_start(void *self, void *provider)
         return 0;
     thread_deallocate(th);
     started = 1;
+#ifndef WT88047
     wlan_id(provider);
     cpufast_start();
     lvl_start();
@@ -168,6 +168,9 @@ static int vib_start(void *self, void *provider)
     mic_start();
     jack_start();
     modem_go();
+#else
+    (void)wlan_id;
+#endif
     IORegistryEntry_setName(self, "vibrator", 0);
     IOService_registerService(self, 0);
     IOLog("msmvib: vibrator ready\n");

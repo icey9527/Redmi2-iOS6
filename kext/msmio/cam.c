@@ -24,6 +24,13 @@ static volatile uint32_t *cci, *gcc, *pins;     /* pins: GPIO 26 to 35 */
 #define P_FRONT_STANDBY 33u
 #define P_VANA 34u                              /* both cameras */
 #define P_REAR_RESET 35u
+#ifdef WT88047
+static volatile uint32_t *af_pwdm;              /* GPIO 120: VCM AF_PWDM */
+#define P_REAR_PWDN 34u
+#define REAR_ID_REG 0x300bu
+#else
+#define REAR_ID_REG 0u
+#endif
 
 static uint32_t rd(volatile uint32_t *p) { uint32_t v = *p; __asm__ volatile("dsb sy" ::: "memory"); return v; }
 static void wr(volatile uint32_t *p, uint32_t v)
@@ -175,12 +182,22 @@ static int sensor_read(uint8_t addr7, uint16_t reg, uint16_t *v)
 
 static void all_off(void)
 {
+#ifdef WT88047
+    out(P_REAR_PWDN, 0, 0);
+    out(P_REAR_RESET, 0, 2);
+    if (af_pwdm) {
+        wr(af_pwdm + 1, 0u);
+        wr(af_pwdm, 1u << 9);
+    }
+    branch(0x52018, 0);
+#else
     out(P_FRONT_RESET, 0, 0);
     out(P_REAR_RESET, 0, 1);
     branch(0x52018, 0);
     branch(0x53018, 0);
     out(P_FRONT_STANDBY, 0, 0);
     out(P_VANA, 0, 20);
+#endif
 }
 
 /* The focus motor: ROHM's BU64245GWZ, the one this phone's Android loads (libactuator_
@@ -241,7 +258,7 @@ static void ask(int cam, const char *name, uint16_t want)
 {
     sensor_power(cam, 1);
     if (!cci_reset(cam == CAM_FRONT))
-        sensor_read(cam == CAM_FRONT ? FRONT_ADDR : REAR_ADDR, 0, &cs.id[cam]);
+        sensor_read(cam == CAM_FRONT ? FRONT_ADDR : REAR_ADDR, cam == CAM_FRONT ? 0u : REAR_ID_REG, &cs.id[cam]);
     LOG("%s: chip ID %04x, %s", name, cs.id[cam], cs.id[cam] == want ? "as expected" : "NOT the expected one");
     if (cam == CAM_REAR && cs.id[cam] == want) {
         cs.motor = 0x0c;
@@ -269,14 +286,22 @@ static void cam_thread(void *arg, int wait_result)
     pins = (volatile uint32_t *)ml_io_map(TLMM_GPIO_CFG(FIRST_PIN), NPINS * 0x1000u);
     cap_regs = (volatile uint32_t *)ml_io_map(0x01b00000u, 0x11000u);
     cap_smmu = (volatile uint32_t *)ml_io_map(0x01845000u, 0x1000u);
+#ifdef WT88047
+    af_pwdm = (volatile uint32_t *)ml_io_map(TLMM_GPIO_CFG(120u), 0x1000u);
+#endif
     if (cci && gcc && pins && cap_regs && cap_smmu) {
         wr(PIN(P_SDA, 0), 1u << 2);             /* CCI: function 1, 2 mA, no pull */
         wr(PIN(P_SCL, 0), 1u << 2);
         wr(PIN(P_MCLK0, 0), 1u << 2);
+#ifdef WT88047
+        ask(CAM_REAR, "rear ov8865", 0x8865);
+        LOG("supplies: L2=%d L6=%d L10=%d L17=%d", ldo_is_on(2), ldo_is_on(6), ldo_is_on(10), ldo_is_on(17));
+#else
         wr(PIN(P_MCLK1, 0), 1u << 2);
         ask(CAM_FRONT, "front mt9v113", 0x2280);
         ask(CAM_REAR, "rear s5k5e2", 0x5e20);
         LOG("supplies: L17 (also the screen's) %s, L10 %s", ldo_is_on(17) == 1 ? "on" : "NOT ON", ldo_is_on(10) == 1 ? "on" : "off");
+#endif
         cs.ready = 1;
     }
 }

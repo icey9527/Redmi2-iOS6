@@ -5,8 +5,13 @@
 #include <string.h>
 
 #define BLACK 64u
-/* The 2 x 2 pattern: green, red / blue, green. */
+#ifdef WT88047
+/* The 2 x 2 pattern: blue, green / green, red (BGGR). */
+enum { P_B, P_GB, P_GR, P_R };
+#else
+/* The 2 x 2 pattern: green, red / blue, green (GRBG). */
 enum { P_GR, P_R, P_B, P_GB };
+#endif
 
 static inline uint8x16_t back8(uint8x16_t v)
 {
@@ -68,8 +73,13 @@ void tone_start(struct tone *t, int full)
     memset(t, 0, sizeof *t);
     t->wr = 400;
     t->wb = 440;
+#ifdef WT88047
+    t->now = (struct expo){ 620, 64, 1248 };
+    t->slow = full ? 2496 : 2496;
+#else
     t->now = (struct expo){ 1010, 64, 2025 };
     t->slow = full ? 4050 : 4050;
+#endif
     lut_make(t);
 }
 
@@ -77,7 +87,11 @@ void tone_start(struct tone *t, int full)
  * each end, of the same colour as two further in. */
 static void unpack(const struct tone *t, const uint8_t *raw, unsigned w, unsigned odd, uint8_t *o)
 {
+#ifdef WT88047
+    const uint8_t *a = t->lut[odd ? P_GR : P_B], *b = t->lut[odd ? P_R : P_GB];
+#else
     const uint8_t *a = t->lut[odd ? P_B : P_GR], *b = t->lut[odd ? P_GB : P_R];
+#endif
     for (unsigned i = 0; i < w; i += 4, raw += 5) {
         uint32_t l = raw[4];
         o[i] = a[(uint32_t)raw[0] << 2 | (l & 3)];
@@ -156,7 +170,11 @@ void rear_picture(struct tone *t, const uint8_t *raw, unsigned line, unsigned w,
                        D = vrhaddq_u8(vhaddq_u8(vld1q_u8(p + i - 1), vld1q_u8(p + i + 1)),
                                       vhaddq_u8(vld1q_u8(n + i - 1), vld1q_u8(n + i + 1))),
                        X = vhaddq_u8(H, V), R, G, B;
-            if (!(j & 1)) {             /* green red green red */
+    #ifdef WT88047
+        if (j & 1) {                /* BGGR: row 0 = BG, row 1 = GR */
+#else
+        if (!(j & 1)) {             /* green red green red */
+#endif
                 R = vbslq_u8(even, H, m);
                 G = vbslq_u8(even, m, X);
                 B = vbslq_u8(even, V, D);

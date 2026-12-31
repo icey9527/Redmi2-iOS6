@@ -19,7 +19,7 @@ setupVideoScalerForPreview, run of 2026-12-23); the plug-in mirrors instead.
 import plistlib
 import sys
 
-SIZE = {1: (1280, 960), 2: (640, 480)}      # by position: back, front
+SIZE = {1: (1632, 1224)}                    # by position: back only (WT88047)
 KEEP = ("Common", "Photo", "High", "Medium", "Low", "640x480", "352x288")
 FORMAT = "420f"
 
@@ -27,6 +27,7 @@ FORMAT = "420f"
 def main():
     with open(sys.argv[1], "rb") as f:
         d = plistlib.load(f)
+    d["AVCaptureDevices"] = [dev for dev in d["AVCaptureDevices"] if dev.get("position") != 2]
     for dev in d["AVCaptureDevices"]:
         size = SIZE.get(dev.get("position"))
         if not size:

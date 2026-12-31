@@ -176,6 +176,16 @@
 #define MDP_INTF_LINE_COUNT     0x0B0u
 #define MDP_INTF_HSYNC_CTL      0x008u          /* clocks a line in bits 16-31 */
 #define MDP_INTF_VSYNC_PERIOD_F0 0x00Cu         /* clocks a frame */
+/* MDSS DSI0 host (DSI 6G v1.3, msm8916 dsi@1a98000). */
+#define DSI0_BASE               0x01A98000u
+#define DSI0_CTRL               (DSI0_BASE + 0x004u)
+#define DSI0_STATUS0            (DSI0_BASE + 0x008u)
+#define DSI0_CMD_DMA_CTRL       (DSI0_BASE + 0x03Cu)
+#define DSI0_DMA_BASE           (DSI0_BASE + 0x048u)
+#define DSI0_DMA_LEN            (DSI0_BASE + 0x04Cu)
+#define DSI0_TRIG_CTRL          (DSI0_BASE + 0x084u)
+#define DSI0_TRIG_DMA           (DSI0_BASE + 0x090u)
+#define DSI0_INTR_CTRL          (DSI0_BASE + 0x110u)
 
 /* SSPP register offsets (mdp5.xml). */
 #define SSPP_SRC_SIZE           0x000u

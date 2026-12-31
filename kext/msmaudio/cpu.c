@@ -269,8 +269,10 @@ void cpu_probe(void)
 
 void cpu_report(void)
 {
-    if (!r.done)
+    static int reported;
+    if (!r.done || reported)
         return;
+    reported = 1;
     uint32_t src = (r.mux_cfg >> 8) & 7u, hid = r.mux_cfg & 0x1fu;
     IOLog("msmcpu: %u MHz measured (was %u, boost %d); mux cmd %08x cfg %08x (src %u, div %u.%u), a53pll mode %08x L %u (%u MHz) "
           "status %08x\n",

@@ -1,0 +1,105 @@
+name: wt88047-h2isp-linux
+
+# Cross-compiles WT88047 H2ISP.mediacapture (OV8865, 1632x1224, BGGR, rear-only)
+# on ubuntu-22.04 using cached sbingner ld64 + Zig Darwin libc headers.
+
+on:
+  push:
+    branches: [debug/ios6]
+    paths:
+      - '.github/workflows/wt88047-h2isp-linux.yml'
+      - 'user/h2isp/**'
+      - 'kext/msmio/camuser.h'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wt88047-h2isp-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  h2isp:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Refuse proprietary inputs
+        run: |
+          if [ -e fw ]; then
+            echo "::error::fw/ is present in the checkout; it must never be committed"
+            exit 1
+          fi
+          if git ls-files | grep -iE '(^|/)fw/|\.(img|ipsw|dmg|hfs)$|(^|/)kernelcache'; then
+            echo "::error::a firmware image is tracked in git; refusing to build"
+            exit 1
+          fi
+
+      - name: Cache sbingner ld64 toolchain and Zig
+        id: cache-tc
+        uses: actions/cache@v4
+        with:
+          path: |
+            /opt/ios-tc
+            /opt/zig
+          key: ios-tc-zig-h2isp-v1
+
+      - name: Install toolchain deps, ld64, and Zig Darwin headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang curl xz-utils file libtinfo5 zlib1g libxml2 libstdc++6
+          if [ ! -d /opt/ios-tc ]; then
+            curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
+            mkdir -p /opt/ios-tc
+            tar --lzma -xf /tmp/tc.tar.lzma -C /opt/ios-tc
+            rm -f /tmp/tc.tar.lzma
+          fi
+          if [ ! -d /opt/zig ]; then
+            ZIG_VER="0.13.0"
+            curl -sfL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
+            mkdir -p /opt/zig
+            tar -xJf /tmp/zig.tar.xz --strip-components=1 -C /opt/zig
+            rm -f /tmp/zig.tar.xz
+          fi
+          TC_DIR=$(find /opt/ios-tc -maxdepth 2 -type d -name bin | head -1)
+          echo "TC_BIN=$TC_DIR" >> "$GITHUB_ENV"
+          echo "ZIG_INC=/opt/zig/lib/libc/include/any-darwin-any" >> "$GITHUB_ENV"
+
+      - name: Build WT88047 H2ISP.mediacapture
+        run: |
+          LD="$TC_BIN/ld"
+          if "$LD" -platform_version ios 6.0 6.0 2>&1 | grep -q "unknown option"; then
+            VER_ARGS="-iphoneos_version_min 6.0"
+          else
+            VER_ARGS="-platform_version ios 6.0 6.0"
+          fi
+          mkdir -p out/h2isp dist
+          CC="clang -arch armv7 -target armv7-apple-ios6.0 -DWT88047 -O2 -Wall -Werror -std=gnu11 -fvisibility=hidden -fno-stack-protector -isystem $ZIG_INC -Ikext/msmio -Iuser/h2isp"
+          for f in h2isp convert; do
+            $CC -c "user/h2isp/$f.c" -o "out/h2isp/$f.o"
+          done
+          "$LD" -arch armv7 $VER_ARGS -dylib \
+            -install_name /System/Library/MediaCapture/H2ISP.mediacapture \
+            -dead_strip \
+            out/h2isp/h2isp.o out/h2isp/convert.o \
+            gpu/toolchain/stubs/CoreFoundation.tbd \
+            gpu/toolchain/stubs/CoreMedia.tbd \
+            gpu/toolchain/stubs/CoreVideo.tbd \
+            gpu/toolchain/stubs/MediaToolbox.tbd \
+            gpu/toolchain/stubs/IOKit.tbd \
+            gpu/toolchain/stubs/libSystem.tbd \
+            -o dist/H2ISP.mediacapture
+          file dist/H2ISP.mediacapture
+          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload H2ISP artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: wt88047-h2isp-linux-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

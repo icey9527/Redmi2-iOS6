@@ -40,7 +40,11 @@ static int sensor_write8(uint8_t addr7, uint16_t reg, uint8_t v)
     return cci_run(0, ST_REPORT0);
 }
 
+#ifdef WT88047
+#include "ov8865_setup.h"
+#else
 #include "s5k5e2_setup.h"
+#endif
 #define REAR_ADDR 0x10u
 
 static int rear_table(const struct s5k_reg *t, uint32_t n)
@@ -53,6 +57,51 @@ static int rear_table(const struct s5k_reg *t, uint32_t n)
     return 0;
 }
 
+#ifdef WT88047
+static int sensor_rmw8(uint8_t addr7, uint16_t reg, uint8_t clr, uint8_t set)
+{
+    uint16_t v = 0;
+    if (sensor_read(addr7, reg, &v))
+        return -1;
+    return sensor_write8(addr7, reg, (uint8_t)(((v >> 8) & ~clr) | set));
+}
+
+/* Lines of exposure, gain in 1/32 (OV8865 1x = 128 -> gain * 4), lines a frame (VTS). */
+static int rear_exposure(uint32_t lines, uint32_t gain, uint32_t frame)
+{
+    uint32_t exp = lines << 4, g = gain << 2;
+    const struct s5k_reg t[] = {
+        { 0x380e, (uint8_t)(frame >> 8) }, { 0x380f, (uint8_t)frame },
+        { 0x3500, (uint8_t)(exp >> 16) }, { 0x3501, (uint8_t)(exp >> 8) }, { 0x3502, (uint8_t)exp },
+        { 0x3508, (uint8_t)(g >> 8) }, { 0x3509, (uint8_t)g },
+    };
+    return rear_table(t, sizeof t / sizeof t[0]);
+}
+
+static int rear_configure(int full)
+{
+    (void)full;
+    if (sensor_write8(REAR_ADDR, 0x0103, 1))
+        return -1;
+    IOSleep(20);
+    if (sensor_write8(REAR_ADDR, 0x0100, 0) ||
+        rear_table(ov8865_init, sizeof ov8865_init / sizeof ov8865_init[0]) ||
+        sensor_write8(REAR_ADDR, 0x3015, 0x01) ||
+        sensor_write8(REAR_ADDR, 0x3018, 0x72) ||
+        sensor_write8(REAR_ADDR, 0x3022, 0x01) ||
+        sensor_write8(REAR_ADDR, 0x4850, 0x10) ||
+        sensor_write8(REAR_ADDR, 0x4851, 0x32) ||
+        sensor_rmw8(REAR_ADDR, 0x3033, 0, 0x20) ||
+        sensor_write8(REAR_ADDR, 0x4837, 0x16) ||
+        rear_table(ov8865_binning_mode, sizeof ov8865_binning_mode / sizeof ov8865_binning_mode[0]) ||
+        sensor_rmw8(REAR_ADDR, 0x3020, 0x08, 0) ||
+        sensor_rmw8(REAR_ADDR, 0x031e, 0, 0x08) ||
+        sensor_rmw8(REAR_ADDR, 0x3033, 0x02, 0) ||
+        rear_table(ov8865_binning, sizeof ov8865_binning / sizeof ov8865_binning[0]))
+        return -1;
+    return rear_exposure(620u, 64u, 1248u);
+}
+#else
 static int rear_configure(int full)
 {
     if (sensor_write8(REAR_ADDR, 0x0103, 1))
@@ -75,6 +124,7 @@ static int rear_exposure(uint32_t lines, uint32_t gain, uint32_t frame)
     };
     return rear_table(t, sizeof t / sizeof t[0]);
 }
+#endif
 
 enum { OP_W, OP_SET, OP_CLR, OP_WAIT1, OP_WAIT0, OP_MCU };
 static const struct { uint16_t reg, val; uint8_t op; } front_setup[] = {
@@ -190,6 +240,15 @@ static int cap_receiver(void)
     STEP("PHY version %08x", rd(PHY(0x188)));
     wr(PHY(0x1ec), 1);
     wr(PHY(0x1f4), 1);
+#ifdef WT88047
+    wr(PHY(0x144), 0x3fu);                              /* clock lane (1) + four data lanes (0, 2, 3, 4) */
+    for (uint32_t l = 0; l < 5u; l++) {
+        wr(PHY(0x40 * l + 4), 0x10);
+        wr(PHY(0x40 * l + 8), 0x18);                    /* settle count for 360 MHz link / 200 MHz timer */
+        wr(PHY(0x1ac + 4 * l), 0x3f);
+        wr(PHY(0x1cc + 4 * l), 0x3f);
+    }
+#else
     wr(PHY(0x144), cap_unit ? 7u : 0xfu);               /* clock lane, one data lane or two */
     for (uint32_t l = 0; l < 3u - cap_unit; l++) {
         wr(PHY(0x40 * l + 4), 0x10);
@@ -197,11 +256,16 @@ static int cap_receiver(void)
         wr(PHY(0x1ac + 4 * l), 0x3f);
         wr(PHY(0x1cc + 4 * l), 0x3f);
     }
+#endif
     wr(CSID(0x0c), 0x7fff);
     if (wait(CSID(0x68), 1u << 11, 1u << 11))
         STEP("decoder: no end of reset (%08x)", rd(CSID(0x68)));
     wr(CSID(0x60), 0xffffffffu);
+#ifdef WT88047
+    wr(CSID(0x04), 0x43203);
+#else
     wr(CSID(0x04), cap_unit ? 0x43200 : 0x43201);
+#endif
     wr(CSID(0x08), cap_unit << 17 | 0xfu);              /* which PHY */
     wr(CSID(0x10), cap_unit ? 0x121e : 0x122b);         /* channel 0: type 1e, YUV 4:2:2, or 2b, raw 10 */
     wr(CSID(0x20), cap_unit ? 0x13 : 0x23);
