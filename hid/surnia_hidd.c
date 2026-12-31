@@ -397,11 +397,18 @@ static void send_nav_back_tap(IOHIDEventSystemClientRef sys)
     CFRelease(hand);
 }
 
-static void *action_thread(void *arg)
+static unsigned last_action_ms;
+
+static void start_action(IOHIDEventSystemClientRef sys, int kind, const char *name)
 {
-    (void)arg;
-    IOHIDEventSystemClientRef sys = action_sys;
-    int kind = action_kind;
+    /* Run synchronously on the main thread: avoids concurrent
+     * IOHIDEventSystemClientDispatchEvent races with backboardd and
+     * eliminates detached thread stack leaks. */
+    unsigned now_ms = uptime_ms();
+    if (last_action_ms && now_ms - last_action_ms < 300u) {
+        SAY("surnia_hidd: %s dropped (cooldown %u ms)\n", name, now_ms - last_action_ms);
+        return;
+    }
     if (kind == ACTION_MENU) {
         for (int i = 0; i < 2; i++) {
             send_key(sys, 0x40, 1, "menu (home)");
@@ -422,23 +429,9 @@ static void *action_thread(void *arg)
         usleep(40000);
         send_key(sys, 0x30, 0, "snapshot (power)");
     }
-    action_kind = 0;
-    return 0;
-}
-
-static void start_action(IOHIDEventSystemClientRef sys, int kind, const char *name)
-{
-    if (action_kind) {
-        SAY("surnia_hidd: %s dropped, action %d running\n", name, action_kind);
-        return;
-    }
-    action_sys = sys;
-    action_kind = kind;
-    pthread_t t;
-    if (pthread_create(&t, 0, action_thread, 0)) {
-        SAY("surnia_hidd: %s: no action thread\n", name);
-        action_kind = 0;
-    }
+    last_action_ms = uptime_ms();
+    (void)action_sys;
+    (void)action_kind;
 }
 
 static unsigned back_down_ms;
@@ -457,7 +450,7 @@ static void send_buttons(IOHIDEventSystemClientRef sys, uint8_t before, uint8_t 
         SAY("surnia_hidd: menu down\n");
         start_action(sys, ACTION_MENU, "menu");
     }
-    /* Back: short press = edge swipe, long press (>= 500 ms) = snapshot.
+    /* Back: short press = nav bar back tap, long press (>= 500 ms) = snapshot.
      * Decided on release, so a long press fires when the key lifts. */
     if (!(before & MTS_BTN_BACK) && (now_b & MTS_BTN_BACK)) {
         back_down_ms = uptime_ms();
@@ -469,7 +462,7 @@ static void send_buttons(IOHIDEventSystemClientRef sys, uint8_t before, uint8_t 
         if (held >= 500u)
             start_action(sys, ACTION_SNAPSHOT, "snapshot");
         else if (fingers)
-            SAY("surnia_hidd: back swipe skipped, %u fingers down\n", fingers);
+            SAY("surnia_hidd: back tap skipped, %u fingers down\n", fingers);
         else
             start_action(sys, ACTION_BACK, "back");
     }
