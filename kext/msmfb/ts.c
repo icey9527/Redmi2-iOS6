@@ -319,7 +319,7 @@ static void ts_report(struct ts_state *s)
             continue;
         unsigned x = ((p[0] & 0x0fu) << 8) | p[1];
         unsigned y = ((p[2] & 0x0fu) << 8) | p[3];
-        if (y >= 1280u && y <= 1450u) {
+        if (y >= 1290u && y <= 1450u) {
             if (!s->vkey_home && s->vkey_logged < 16u) {
                 LOG("vkey %u,%u", x, y);
                 s->vkey_logged++;

@@ -686,7 +686,7 @@ void dsi_panel_power(int on)
             dsi_send_dcs0(0x11u);   /* Sleep Out */
             IOSleep(120);
             dsi_send_dcs0(0x29u);   /* Display On */
-            IOSleep(60);            /* let first wake frame land before backlight glows */
+            IOSleep(90);            /* let wake frame finish before backlight turns on */
         } else {
             dsi_send_dcs0(0x28u);   /* Display Off */
             IOSleep(20);

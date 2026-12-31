@@ -87,6 +87,9 @@ struct msmaudio {
     uint32_t ring_phys;         /* the output ring's physical address (0: not contiguous) */
     uint32_t ring_len;          /* the length of its first physical segment */
     int16_t *ring_va;           /* the kernel's (cached) view of it */
+    int16_t *inring_va;         /* cached kernel alias of the input ring (WT88047):
+                                 * only its address is used, to invalidate the
+                                 * HAL's cached view of the DMA-written ring */
     int16_t *ring_wc;           /* an uncached (write-combined) kernel view, as the HAL's: what the scans,
                                  * the marker and the eraser use (run H1g: through the cached view the
                                  * scans never saw the HAL's writes) */
@@ -218,6 +221,24 @@ static void erase_behind(struct msmaudio *d)
 static void rec_round(struct msmaudio *d, uint32_t gen);
 static void rec_sums(struct msmaudio *d);
 #endif
+/* The mic DMA writes the input ring behind the CPU's back, and the HAL
+ * reads it through a cached mapping (in iOS RAM every mapping is cached,
+ * whatever ma_stream_memory asks for): without this the HAL replays the
+ * previous wrap's samples until lines happen to be evicted. Invalidate
+ * only -- never clean: a dirty line here holds stale data, and writing
+ * it back would overwrite what the DMA just delivered. */
+static void invalidate_inring(struct msmaudio *d)
+{
+    if (!d->inring_va)
+        return;
+    uint32_t va = (uint32_t)(uintptr_t)d->inring_va;
+    for (uint32_t o = 0; o < RING_BYTES; o += 64u) {
+        uint32_t a = va + o;
+        __asm__ volatile("mcr p15, 0, %0, c7, c6, 1" :: "r"(a) : "memory"); /* DCIMVAC */
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+}
+
 static void clock_thread(void *arg, int wait_result)
 {
     struct msmaudio *d = arg;
@@ -256,6 +277,7 @@ static void clock_thread(void *arg, int wait_result)
                     flush_dcache((uint32_t)(uintptr_t)d->ring_va, RING_BYTES, 0);
                 }
             }
+            invalidate_inring(d);
         }
 #ifdef SNDREC
         rec_sums(d);
@@ -349,6 +371,7 @@ static IOReturn ma_start_io(struct msmaudio *d)
         if (d->ring_phys != SOUND_RING_PHYS && d->ring_va)
             flush_dcache((uint32_t)(uintptr_t)d->ring_va, RING_BYTES, 0);
     }
+    invalidate_inring(d);
     d->erased = 0;
     d->min_lead = ~0u;
     d->max_lead = 0;
@@ -925,17 +948,18 @@ static int ma_start(struct msmaudio *d, void *provider)
         d->ring = IOBufferMemoryDescriptor_withOptions(kIOMemoryKernelUserShared | kIODirectionInOut, RING_BYTES, 4096);
         d->ring_va = d->ring ? IOBufferMemoryDescriptor_getBytesNoCopy(d->ring) : 0;
     }
-    void *inring_va = 0;
+    d->inring_va = 0;
     uint32_t inring_phys = 0;
     if (own) {
         inring_phys = MIC_RING_PHYS;
         d->inring = IOMemoryDescriptor_withPhysicalAddress(inring_phys, RING_BYTES, kIODirectionInOut);
     } else {
-        inring_va = IOMallocContiguous(RING_BYTES, 4096, &inring_phys);
-        if (inring_va)
+        d->inring_va = (int16_t *)IOMallocContiguous(RING_BYTES, 4096, &inring_phys);
+        if (d->inring_va)
             d->inring = IOMemoryDescriptor_withPhysicalAddress(inring_phys, RING_BYTES, kIODirectionInOut);
         if (!d->inring) {
             inring_phys = 0;
+            d->inring_va = 0;
             d->inring = IOBufferMemoryDescriptor_withOptions(kIOMemoryKernelUserShared | kIODirectionInOut, RING_BYTES, 4096);
         }
     }
@@ -955,9 +979,9 @@ static int ma_start(struct msmaudio *d, void *provider)
         d->ring_wc = d->ring_map ? (int16_t *)IOMemoryMap_getVirtualAddress(d->ring_map) : 0;
     }
     if (!own) {
-        if (inring_va) {
-            bzero(inring_va, RING_BYTES);
-            flush_dcache((uint32_t)inring_va, RING_BYTES, 0);
+        if (d->inring_va) {
+            bzero(d->inring_va, RING_BYTES);
+            flush_dcache((uint32_t)d->inring_va, RING_BYTES, 0);
         } else {
             bzero(IOBufferMemoryDescriptor_getBytesNoCopy(d->inring), RING_BYTES);
         }

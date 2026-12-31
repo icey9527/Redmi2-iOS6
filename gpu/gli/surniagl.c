@@ -48,6 +48,7 @@
  * Not yet: IOSurface textures, zero-copy present.
  */
 #include <dlfcn.h>
+#include <errno.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
@@ -211,6 +212,8 @@ static void *log_writer(void *arg)
     char path[160];
     snprintf(path, sizeof path, "/private/var/surnia-gl-%s.txt", getprogname());
     FILE *file = fopen(path, "r+");
+    if (!file)
+        fprintf(stderr, "surniagl: log %s not writable errno=%d\n", path, errno);
     if (!file && installed_app() && getenv("HOME")) {
         char own[1100];
         snprintf(own, sizeof own, "%s/Library/Caches/surnia-gl.txt", getenv("HOME"));
@@ -299,13 +302,16 @@ __attribute__((constructor)) static void pin_image(void)
     Dl_info info;
     if (dladdr((const void *)pin_image, &info) && info.dli_fname)
         dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+    gli_log("engine loaded (pid %d, prog %s)", getpid(), getprogname());
 }
 
 static int allowed_by_name(void)
 {
     FILE *f = fopen("/private/var/surnia-gl-allow", "r");
-    if (!f)
+    if (!f) {
+        gli_log("allow fopen failed errno=%d", errno);
         return 0;
+    }
     const char *me = getprogname();
     char line[128];
     int ok = 0;
@@ -319,7 +325,7 @@ static int allowed_by_name(void)
 
 static int is_enabled(void)
 {
-    if (enabled < 0) {
+    if (enabled <= 0) {
         const char *e = getenv("SURNIA_GL");
         enabled = (e && e[0] == '1') || allowed_by_name() ||
                   (installed_app() && access("/Library/Surnia/no-app-gl", F_OK));
@@ -522,8 +528,12 @@ static struct pipe_frontend_screen *get_screen(void)
 EXPORT int gliInitializeLibrary(void *services, void *flags, int count, int x, uint32_t opts)
 {
     (void)services; (void)flags; (void)count; (void)x; (void)opts;
-    if (!is_enabled())
+    gli_log("gliInitializeLibrary called, SURNIA_GL=%s prog=%s",
+            getenv("SURNIA_GL") ? getenv("SURNIA_GL") : "(null)", getprogname());
+    if (!is_enabled()) {
+        gli_log("declined: is_enabled=0");
         return GLI_NO_RENDERER;
+    }
     int n = hook_opengles();
 #ifndef SURNIAGL_BUILD
 #define SURNIAGL_BUILD "?"

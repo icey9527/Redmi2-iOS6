@@ -193,6 +193,7 @@ static void cam_stop(void)
 
 static IOReturn cam_go(void *owner, int cam, int mode)
 {
+    IOLog("msmcam: go cam=%d mode=%d\n", cam, mode);
     if (cs.owner && cs.owner != owner)
         return kIOReturnExclusiveAccess;
 #ifdef WT88047

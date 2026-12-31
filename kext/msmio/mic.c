@@ -20,9 +20,7 @@
 #define LOG(fmt, ...) IOLog("msmmic: " fmt "\n", ##__VA_ARGS__)
 
 #define RING_BYTES   0x10000u           /* audio.c's RING_BYTES */
-#define ADC_GAIN     7u                 /* 0..8; stock Android's for this microphone */
-/* iOS asks for 8 dB when it records, and then the digital gain is +5 dB. With 3 dB less in
- * the ADC and -10 dB here speech was recorded at -40 dB, 18 dB too low (2026-12-23). */
+#define ADC_GAIN     5u                 /* 0..8; nominal after DCIMVAC cache fix */
 #define IOS_LESS_DB  3
 
 static volatile uint32_t *gcc, *lpaif, *cdc;
@@ -119,7 +117,7 @@ static void analog(int on)
         return;
     }
 #ifdef WT88047
-    abits(0xf141, 0xf8, 24u << 3);              /* MICB_1_VAL: 2.8 V (WT88047 qcom,micbias-lvl) */
+    abits(0xf141, 0xf8, 4u << 3);               /* MICB_1_VAL: 1.8 V (lowered from 2.8 V to cut hiss) */
 #else
     abits(0xf141, 0xf8, 4u << 3);               /* MICB_1_VAL: 1.8 V */
 #endif
@@ -174,15 +172,16 @@ static void look(void)
     IOSleep(100);
     uint32_t p1 = R(lpaif, WRDMA + 0xc);
     int32_t lo[2] = { 32767, 32767 }, hi[2] = { -32768, -32768 };
-    uint32_t at = ((p1 - MIC_RING_PHYS) & (RING_BYTES - 1)) / 2;
+    uint32_t base = mic_ring_phys ? mic_ring_phys : MIC_RING_PHYS;
+    uint32_t at = ((p1 - base) & (RING_BYTES - 1)) / 2;
     for (uint32_t i = 0; i < 4096; i++) {       /* the last 43 ms */
         int32_t v = ring[(at - 4096u + i) & (RING_BYTES / 2 - 1)];
         int c = i & 1;
         if (v < lo[c]) lo[c] = v;
         if (v > hi[c]) hi[c] = v;
     }
-    LOG("start %u: gain %d dB asked; DMA at +%x, 100 ms later +%x; left %d..%d, right %d..%d; PMIC errors %u", starts, (int)mic_volume - (int)MIC_VOLUME_0DB, p0 - MIC_RING_PHYS,
-        p1 - MIC_RING_PHYS, lo[0], hi[0], lo[1], hi[1], errors);
+    LOG("start %u: gain %d dB asked; DMA at +%x, 100 ms later +%x; left %d..%d, right %d..%d; PMIC errors %u", starts, (int)mic_volume - (int)MIC_VOLUME_0DB, p0 - base,
+        p1 - base, lo[0], hi[0], lo[1], hi[1], errors);
 }
 
 static void mic_thread(void *arg, int wait_result)
