@@ -450,8 +450,9 @@ static void send_buttons(IOHIDEventSystemClientRef sys, uint8_t before, uint8_t 
         SAY("surnia_hidd: menu down\n");
         start_action(sys, ACTION_MENU, "menu");
     }
-    /* Back: short press = nav bar back tap, long press (>= 500 ms) = snapshot.
-     * Decided on release, so a long press fires when the key lifts. */
+    /* Back: short press is intentionally a no-op (iOS 6 has no global back key
+     * and a blind top-left tap opens Home screen apps). Long press (>= 500 ms)
+     * takes a screenshot via native Power+Home. */
     if (!(before & MTS_BTN_BACK) && (now_b & MTS_BTN_BACK)) {
         back_down_ms = uptime_ms();
         SAY("surnia_hidd: back down\n");
@@ -461,11 +462,8 @@ static void send_buttons(IOHIDEventSystemClientRef sys, uint8_t before, uint8_t 
         SAY("surnia_hidd: back up after %u ms\n", held);
         if (held >= 500u)
             start_action(sys, ACTION_SNAPSHOT, "snapshot");
-        else if (fingers)
-            SAY("surnia_hidd: back tap skipped, %u fingers down\n", fingers);
-        else
-            start_action(sys, ACTION_BACK, "back");
     }
+    (void)fingers;
 }
 
 /* ---- scheduling ---- */
