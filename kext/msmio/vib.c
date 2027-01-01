@@ -171,6 +171,7 @@ static int vib_start(void *self, void *provider)
 #else
     (void)wlan_id;
 #endif
+    usb_start();                        /* both builds: enumeration thread */
     IORegistryEntry_setName(self, "vibrator", 0);
     IOService_registerService(self, 0);
     IOLog("msmvib: vibrator ready\n");
