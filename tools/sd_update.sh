@@ -351,7 +351,7 @@ elif [ -f "$HERE/out/gli/SurniaGL" ]; then
         for f in surnia-gldemo.txt surnia-gl-GLDemo.txt surnia-gl-backboardd.txt; do
             [ -f "$VOL/private/var/$f" ] || touch "$VOL/private/var/$f"
         done
-        chown 501:501 "$VOL/private/var/surnia-gldemo.txt" "$VOL/private/var/surnia-gl-GLDemo.txt"
+        chown 501:501 "$VOL/private/var/surnia-gldemo.txt" "$VOL/private/var/surnia-gl-GLDemo.txt" "$VOL/private/var/surnia-gl-backboardd.txt"
         # Tiled textures: off until GL Demo's speed test finds them right and faster
         # and writes "1" and the order; that is kept (it is the GPU's, not the
         # build's). SURNIA_TILES=off: off again until the next test.

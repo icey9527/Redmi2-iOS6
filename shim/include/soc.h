@@ -99,6 +99,13 @@
 #define WT88047_TS_RESET_GPIO   12u
 #define WT88047_TS_IRQ_GPIO     13u
 #define WT88047_GPIO_VOL_UP     107u          /* confirmed 0x6b in stock wt88047 boot.img DTB */
+/* BLSP1 QUP2 (blsp_i2c2): the discrete sensors (kext/msmio/wtsens.c).
+ * Mainline msm8916-pins.dtsi i2c2_default: gpio6/gpio7, function blsp_i2c2;
+ * the IMU interrupt is GPIO 115 (mainline wt88047 DTS imu@68). The TLMM
+ * function number is unverified on this board: wtsens tries 3, then 2. */
+#define WT88047_SENS_SDA_GPIO   6u
+#define WT88047_SENS_SCL_GPIO   7u
+#define WT88047_SENS_IRQ_GPIO   115u
 
 /* BLSP1 QUP2 (stock DT i2c@78b6000, qcom,i2c-msm-v2; GIC SPI 96). */
 #define BLSP1_QUP2_BASE         0x078B6000u

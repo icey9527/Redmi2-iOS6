@@ -19,6 +19,10 @@ enum { SENS_ACCEL = 1, SENS_ALS = 2, SENS_PROX = 3 };
 void hub_set_interval(int kind, uint32_t us);
 void hub_start(void);
 
+/* ---- wtsens.c: WT88047 discrete I2C sensors (falls back to hub_start) ---- */
+void wtsens_set_interval(int kind, uint32_t us);
+void wtsens_start(void);
+
 /* ---- sens.c: the IOHIDEventService devices (MSMSensor) ---- */
 void sens_meta_init(void);
 void sens_meta_fini(void);
