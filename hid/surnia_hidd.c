@@ -22,8 +22,9 @@
  * own buttons): Power -> Power (0x30), Volume Up -> Volume Increment
  * (0xe9), Volume Down -> Volume Decrement (0xea), capacitive Home -> Menu,
  * i.e. Home (0x40). Capacitive Menu double-presses Home (app switcher);
- * capacitive Back short-press injects a left-edge right swipe, long-press
- * sends consumer Snapshot (0x65).
+ * capacitive Back short-press is intentionally a no-op (iOS 6 has no
+ * global back key and a blind top-left tap opens Home-screen apps),
+ * long-press takes a screenshot via the native Power+Home chord.
  *
  * Polls the user client every 8 ms (TODO(tsuc): a blocking read). Logs to
  * the console and to LOG_PATH on the root file system (the SD card).
@@ -251,35 +252,74 @@ static void dispatch(IOHIDEventSystemClientRef sys, IOHIDEventRef e, const char 
 
 /* ---- geometry ---- */
 
-static struct hid_geom geom = { 640, 540, 48 };
+/* WT88047 (Redmi 2, 720x1280) scales the whole 640-wide frame onto the
+ * panel: columns 0-639. The old fallback {640, 540, 48} was surnia's crop
+ * (540 columns from column 48); kept for the whole run when AppleCLCD was
+ * not up yet at the one startup read, it compressed and shifted every
+ * touch x, so taps near an input box's edge landed outside it. The
+ * fallback is now the WT88047 geometry, and a failed read is retried
+ * (retry_geometry) until AppleCLCD publishes all three properties, so a
+ * late display kext self-heals instead of locking in a guess. */
+static struct hid_geom geom = { 640, 640, 0 };
+static int geom_ready;
+static unsigned geom_tries, geom_next_try_ms;
 
-static uint32_t clcd_prop(mach_port_t clcd, const char *key, uint32_t dflt)
+/* One AppleCLCD property as a non-negative number; 0 if absent or not a
+ * number (crop-x is legitimately 0, so absence must not read as 0). */
+static int clcd_prop(mach_port_t clcd, const char *key, uint32_t *out)
 {
     CFTypeRef v = IORegistryEntryCreateCFProperty(clcd, CFSTR(key), kCFAllocatorDefault, 0);
     int32_t n = 0;
-    if (v && CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue(v, kCFNumberSInt32Type, &n) && n > 0) {
-        CFRelease(v);
-        return (uint32_t)n;
-    }
+    int ok = v && CFGetTypeID(v) == CFNumberGetTypeID() &&
+             CFNumberGetValue(v, kCFNumberSInt32Type, &n) && n >= 0;
     if (v)
         CFRelease(v);
-    return dflt;
+    if (ok)
+        *out = (uint32_t)n;
+    return ok;
 }
 
-static void read_geometry(void)
+static int read_geometry(void)
 {
+    uint32_t disp_w = 0, panel_w = 0, crop_x = 0;
     mach_port_t clcd = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("AppleCLCD"));
-    if (!clcd) {
-        SAY("surnia_hidd: no AppleCLCD; assuming %u of %u columns shown from column %u\n", geom.panel_w,
-            geom.disp_w, geom.crop_x);
-        return;
+    int ok = clcd && clcd_prop(clcd, "display-width", &disp_w) && clcd_prop(clcd, "panel-width", &panel_w) &&
+             clcd_prop(clcd, "crop-x", &crop_x) && disp_w > 0 && panel_w > 0 && panel_w <= disp_w &&
+             crop_x <= disp_w - panel_w;
+    if (clcd)
+        IOObjectRelease(clcd);
+    if (!ok) {
+        geom_tries++;
+        if (geom_tries == 1 || geom_tries % 30 == 0)
+            SAY("surnia_hidd: AppleCLCD geometry not ready (%s, try %u); assuming %u of %u columns shown from "
+                "column %u, retrying\n",
+                clcd ? "properties missing or implausible" : "no AppleCLCD", geom_tries, geom.panel_w, geom.disp_w,
+                geom.crop_x);
+        return 0;
     }
-    geom.disp_w = clcd_prop(clcd, "display-width", geom.disp_w);
-    geom.panel_w = clcd_prop(clcd, "panel-width", geom.panel_w);
-    geom.crop_x = clcd_prop(clcd, "crop-x", 0);
-    IOObjectRelease(clcd);
+    geom.disp_w = disp_w;
+    geom.panel_w = panel_w;
+    geom.crop_x = crop_x;
+    geom_ready = 1;
     SAY("surnia_hidd: frame %u wide, panel shows columns %u-%u\n", geom.disp_w, geom.crop_x,
         geom.crop_x + geom.panel_w - 1);
+    return 1;
+}
+
+/* At most one attempt a second, from the main loop before dispatching a
+ * report, so the first touch after AppleCLCD comes up already uses the
+ * published geometry. Never blocks startup or input: until then the
+ * WT88047 fallback above applies. */
+static void retry_geometry(void)
+{
+    unsigned now;
+    if (geom_ready)
+        return;
+    now = uptime_ms();
+    if (geom_next_try_ms && now < geom_next_try_ms)
+        return;
+    geom_next_try_ms = now + 1000u;
+    read_geometry();
 }
 
 /* ---- touches ---- */
@@ -642,7 +682,7 @@ int main(void)
     pthread_create(&at, 0, stay_awake, 0);  /* also before: an ordinary thread */
     go_realtime("main");
     mach_port_t conn = open_touch();
-    read_geometry();
+    retry_geometry(); /* once now; the loop below keeps retrying if AppleCLCD is late */
     pthread_t lt;
     if (pthread_create(&lt, 0, listener, 0)) {
         say("surnia_hidd: no listener thread; stopping\n");
@@ -690,6 +730,7 @@ int main(void)
             }
         }
         if (!have || r.seq != last.seq) {
+            retry_geometry(); /* self-heal a late AppleCLCD before mapping this report */
             if (have)
                 send_buttons(sys, last.buttons, r.buttons, r.n);
             if (ready && r.max_x && r.max_y)
