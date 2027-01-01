@@ -71,6 +71,20 @@ static void test_map(void)
     struct hid_geom full = { 540, 540, 0 };          /* no crop */
     hid_map(&full, 270, 0, 540, 960, &x, &y);
     NEAR(x, 0.5);
+    /* WT88047 (Redmi 2): the whole 640-wide frame is scaled onto the
+     * 720x1280 panel, columns 0-639, so panel edges are frame edges.
+     * surnia_hidd's fallback geometry must be this, not surnia's crop
+     * above, or every touch x is compressed and shifted. */
+    struct hid_geom wt = { 640, 640, 0 };
+    hid_map(&wt, 0, 0, 720, 1280, &x, &y);
+    NEAR(x, 0);
+    NEAR(y, 0);
+    hid_map(&wt, 360, 640, 720, 1280, &x, &y);
+    NEAR(x, 0.5);
+    NEAR(y, 0.5);
+    hid_map(&wt, 720, 1280, 720, 1280, &x, &y);
+    NEAR(x, 1);
+    NEAR(y, 1);
 }
 
 static void test_grip(void)
