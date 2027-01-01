@@ -171,6 +171,7 @@ static int vib_start(void *self, void *provider)
 #else
     (void)wlan_id;
     flash_start();
+    jack_start();               /* WT88047: MBHC detection + GPIO8/117 routing */
 #endif
     IORegistryEntry_setName(self, "vibrator", 0);
     IOService_registerService(self, 0);
