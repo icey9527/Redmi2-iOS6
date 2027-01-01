@@ -27,8 +27,11 @@
  *  - Vsync from the MDP interrupt (MDSS IRQ 72 on msm8916) instead of a
  *    timer: needs this kernel's interrupt controller to deliver GIC SPIs
  *    to an IOInterruptEventSource.
- *  - Panel power (RequestPowerChange 0): the panel's DSI off sequence; the
- *    backlight already follows it (bl.c).
+ * Panel power is done: RequestPowerChange 0 -> bl_power(0) -> DSI
+ * display-off (0x28) + sleep-in (0x10), wake reverses it (ts.c/fb.c
+ * dsi_panel_power), and vsync notifications stop while asleep. True
+ * system suspend is not done and must not be enabled by dropping
+ * surnia_hidd's NoIdleSleepAssertion before a wake path exists.
  */
 #include "msmfb.h"
 #include "fbmem.h"
@@ -707,9 +710,21 @@ void fb_power_change(struct clcd *c, uint32_t state)
     IOLog("msmfb: RequestPowerChange %u -> %u\n", d->power_state, state);
     if ((state != 0) != (d->power_state != 0) || !d->power_known) {
         lck_mtx_lock(d->lock);
-        bl_power(state != 0);
-        lck_mtx_unlock(d->lock);
+        d->power_state = state;
         d->power_known = 1;
+        bl_power(state != 0);
+        /* Wake: vsync was gated off while the display slept (below);
+         * restart it for any client still subscribed, or QuartzCore
+         * never renders again. Sleep: the next tick gates itself. */
+        if (state && !d->timer_on && d->timer) {
+            for (int i = 0; i < MSMFB_MAX_CLIENTS; i++)
+                if (d->clients[i] && d->clients[i]->s.vsync_on) {
+                    d->timer_on = 1;
+                    arm(d);
+                    break;
+                }
+        }
+        lck_mtx_unlock(d->lock);
     }
     d->power_state = state;
 }
@@ -742,6 +757,16 @@ static void vsync_fire(void *owner, void *sender)
         lck_mtx_unlock(d->swap_lock);
     }
     lck_mtx_lock(d->lock);
+    /* Display asleep: do not keep a 60 Hz timer (and QuartzCore) waking
+     * all night for frames nobody sees. This is standby power saving
+     * only -- system sleep stays held off by surnia_hidd's
+     * NoIdleSleepAssertion until a real wake path exists, and
+     * fb_power_change re-arms vsync on wake. */
+    if (d->power_known && !d->power_state) {
+        d->timer_on = 0;
+        lck_mtx_unlock(d->lock);
+        return;
+    }
     if (!d->hw_frames)
         d->frames++;
     uint64_t f = frames_now(d);
@@ -771,11 +796,12 @@ void fb_vsync_changed(struct clcd *c)
     int any = 0;
     for (int i = 0; i < MSMFB_MAX_CLIENTS; i++)
         any |= d->clients[i] && d->clients[i]->s.vsync_on;
-    if (any && !d->timer_on && d->timer) {
+    if (any && !d->timer_on && d->timer && !(d->power_known && !d->power_state)) {
         d->timer_on = 1;
         arm(d);
     }
-    /* Off: the next tick finds no client and does not re-arm. */
+    /* Off (or display asleep): the next tick does not re-arm;
+     * fb_power_change re-arms on wake. */
 }
 
 int fb_add_client(struct clcd *c, struct fb_uc *u)

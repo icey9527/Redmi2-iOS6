@@ -318,7 +318,7 @@ IO_EXTRA := AppleEmbeddedHIDEventService_gMetaClass=0x8050ab90 AppleEmbeddedHIDE
             AppleEmbeddedHIDEventService_ctor=0x80501fa5 IOHIDEvent_light=0x805003f5 IOHIDEvent_prox=0x8050047d
 IO_FB_SYMS := spmi_read spmi_write rpm_vote msm_readl msm_writel rpm_ldo smd_get smd_set smd_open scan_dev scan_pend scan_alt scan_alt_pipe fb_scanout_fence
 # and from the audio kext
-IO_AUDIO_SYMS := mic_hook hw_ready mic_volume audio_jack gpu_ramlog slots up_phys show_hook gpu_lock gpu_unlock gpu_retired gpu_last_submitted gpu_bo_new
+IO_AUDIO_SYMS := wt88047_aw2013_set_state mic_hook hw_ready mic_volume audio_jack gpu_ramlog slots up_phys show_hook gpu_lock gpu_unlock gpu_retired gpu_last_submitted gpu_bo_new
 $(OUT)/io:
 	mkdir -p $@
 $(OUT)/io/%.o: $(IO_DIR)/%.c $(wildcard $(IO_DIR)/*.h) $(AUDIO_DIR)/msmaudio.h $(KEXT_DIR)/kern.h $(INC)/soc.h Makefile | $(OUT)/io
@@ -423,6 +423,11 @@ $(OUT)/host/test_ipccore: tests/host/test_ipccore.c kext/msmio/ipccore.c kext/ms
 	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -Ikext/msmio tests/host/test_ipccore.c kext/msmio/ipccore.c -o $@
 
+$(OUT)/host/test_usbcore: tests/host/test_usbcore.c kext/msmio/usbcore.c kext/msmio/usbcore.h
+	mkdir -p $(OUT)/host
+	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -Ikext/msmio tests/host/test_usbcore.c kext/msmio/usbcore.c -o $@
+
 $(OUT)/host/test_wlancore: tests/host/test_wlancore.c kext/msmaudio/wlancore.c kext/msmaudio/wlancore.h
 	mkdir -p $(OUT)/host
 	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -fsanitize=address,undefined \
@@ -474,7 +479,7 @@ MAC_TESTS := $(if $(PORTABLE),,$(OUT)/host/test_convert $(OUT)/host/test_h2isp)
 test: $(OUT)/host/test_host $(OUT)/host/test_mon $(OUT)/host/mon_render $(OUT)/host/test_fbcore $(OUT)/host/test_sdcore \
       $(OUT)/host/test_aes $(OUT)/host/test_tscore $(OUT)/host/test_tsprobe $(OUT)/host/test_rpmcore $(OUT)/host/test_hidcore \
       $(OUT)/host/test_wcnsscore $(OUT)/host/test_wlancore $(OUT)/host/test_a80211 $(OUT)/host/test_wpa $(OUT)/host/test_pixconv \
-      $(OUT)/host/test_btcore $(OUT)/host/test_hubcore $(OUT)/host/test_vibcore $(OUT)/host/test_tempcore $(OUT)/host/test_ipccore \
+      $(OUT)/host/test_btcore $(OUT)/host/test_hubcore $(OUT)/host/test_vibcore $(OUT)/host/test_tempcore $(OUT)/host/test_ipccore $(OUT)/host/test_usbcore \
       $(MAC_TESTS) $(OUT)/host/test_bc3
 	$(PYTHON) -I tests/make_fixtures.py $(OUT)/host
 	$(OUT)/host/test_host $(OUT)/host
@@ -497,6 +502,7 @@ test: $(OUT)/host/test_host $(OUT)/host/test_mon $(OUT)/host/mon_render $(OUT)/h
 	$(OUT)/host/test_vibcore
 	$(OUT)/host/test_tempcore
 	$(OUT)/host/test_ipccore
+	$(OUT)/host/test_usbcore
 	$(if $(PORTABLE),,$(OUT)/host/test_convert)
 	$(if $(PORTABLE),,$(OUT)/host/test_h2isp)
 	$(OUT)/host/test_bc3

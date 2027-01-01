@@ -47,3 +47,30 @@ of the modem's firmware and the activation.
 
 locationd's GPS code expects the 4S's modem as well; positions from QMI service 16
 (LOC) have to reach it, or a location provider of our own.
+
+## WCNSS memory migration — checklist only (not done, 2027-01-01)
+
+WT88047 WCNSS firmware is linked at `0x8b600000..0x8bc01000`
+(`kext/msmaudio/wcnsscore.h`), inside the modem's reserved span
+(`0x86800000+0x5500000`). If the modem image really reaches it — the shim
+now logs `modem: probe span ... overlap=` every boot — one of them must
+move. Moving WCN to `0x8be00000` is **not** in this batch; prerequisites
+and the full change list, in order:
+
+1. Parse the local `wcnss.mdt` PT_LOAD flags: relocation is only allowed
+   when segments carry SEG_RELOC (flags bit 27); `wcn_plan` refuses a
+   moved base otherwise, and TZ PAS mem_setup would too. No reloc bit =
+   migration impossible; shrink `MSS_MEM_SIZE` instead if the modem span
+   (probe log) allows.
+2. Check the firmware span `p.size`: `0x8be00000+6MiB=0x8c400000` is
+   pstore and `+7MiB` is the kernel, so `WCN_MEM_SIZE` must become
+   6 MiB; a span over 6 MiB does not fit at the new base.
+3. If both pass: `wcnsscore.h` base/size, `WCN_NV` out of the old region
+   (below pstore, after confirming pstore's real occupancy; `WCN_NET`
+   follows), host-test fixtures in `tests/host/test_wcnsscore.c`, and
+   confirm the shim memmap/DT reservation covers the new region so the
+   kernel never allocates it as RAM. `shim/src/wcnss.c` goes through the
+   macros; `shim/src/modem.c` needs only its comment updated.
+4. Verify: host tests, then Wi-Fi only on device (mem_setup returns 0,
+   WCNSS_CTRL version sane), then modem + Wi-Fi together. Any non-zero
+   mem_setup = roll the base back.

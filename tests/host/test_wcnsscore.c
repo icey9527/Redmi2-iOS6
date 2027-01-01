@@ -69,8 +69,8 @@ static void test_plan(void)
         EQ(wcn_plan(c, cut, WCN_MEM_BASE, WCN_MEM_SIZE, &p) < 0, 1);
         free(c);
     }
-    make(d, 0);                                     /* not relocatable: only where it was linked */
-    EQ(wcn_plan(d, len, WCN_MEM_BASE, WCN_MEM_SIZE, &p), WCN_EROOM);
+    make(d, 0);                                     /* not relocatable: only where it was linked (0x8b600000) */
+    EQ(wcn_plan(d, len, WCN_MEM_BASE + 0x100000u, WCN_MEM_SIZE, &p), WCN_EROOM);
     EQ(wcn_plan(d, len, 0x8b600000, WCN_MEM_SIZE, &p), 0);
     w32(d + 52 + 32 * 3 + 16, 0x1001);              /* more in the file than in memory */
     EQ(wcn_plan(d, len, 0x8b600000, WCN_MEM_SIZE, &p), WCN_EFORMAT);

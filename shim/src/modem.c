@@ -146,6 +146,14 @@ static int start(const struct payload *pl)
         klog(CON_BAD, "modem: bad .mdt (%d)\n", rc);
         return -2;
     }
+    /* Probe: the modem's real span vs the WCNSS firmware region. MSS is
+     * reserved up to 0x8bd00000 but WT88047 WCNSS sits at WCN_MEM_BASE
+     * inside that; whether the modem image actually reaches it decides
+     * if WCN must move (docs/USB-PLAN.md sibling: WCN migration list in
+     * docs/MODEM-PLAN.md). Log it every boot, change nothing yet. */
+    klog(MSS_MEM + p.size > WCN_MEM_BASE ? CON_BAD : CON_NORMAL,
+         "modem: probe span %08x+%x (%u segs, linked %08x) wcn %08x overlap=%d\n",
+         MSS_MEM, p.size, p.n, p.lo, WCN_MEM_BASE, MSS_MEM + p.size > WCN_MEM_BASE);
     char name[] = "modem.b00";
     for (unsigned i = 0; i < p.n; i++) {
         seg_name(name, p.seg[i].index);
@@ -158,6 +166,11 @@ static int start(const struct payload *pl)
     copy_blocks(MBA_MEM, (uint32_t)(uintptr_t)mba.data, mba.size);
     copy_blocks(META_MEM, (uint32_t)(uintptr_t)mdt.data, mdt.size);
 
+    /* PAS cmd 10 (MSS reset) via Legacy buffered SCM (r0=1): this TZ
+     * rejects the SMCCC v2 form WCNSS first tried. Probe both calls and
+     * print r0/resp verbatim -- dual 0 is the only pass; anything else
+     * stops here, before clocks/MBA, so the log separates SCM refusal
+     * from MBA/clock failure. */
     uint32_t lr0_1 = 0, resp1 = 0, lr0_2 = 0, resp2 = 0;
     uint32_t r = pil_legacy_call(10u, 1u, 0, 0, 1u, &lr0_1, &resp1); /* TZ: modem reset on, off */
     mdelay(1);
@@ -219,7 +232,8 @@ int modem_start(const struct payload *pl)
     int rc = start(pl);
     if (rc <= -5) {
         uint32_t lr0 = 0, lresp = 0;
-        pil_legacy_call(10u, 1u, 0, 0, 1u, &lr0, &lresp); /* back into reset */
+        uint32_t rr = pil_legacy_call(10u, 1u, 0, 0, 1u, &lr0, &lresp); /* back into reset */
+        klog(rr ? CON_BAD : CON_NORMAL, "modem: probe reset-back leg %x(%x:%x)\n", rr, lr0, lresp);
     } else if (!rc)
         writel(MODEM_STARTED_MAGIC, MODEM_STARTED);
     klog(rc ? CON_BAD : CON_GOOD, "modem: %s (%d) after %u ms\n", rc ? "not started" : "running", rc,

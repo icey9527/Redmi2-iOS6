@@ -41,10 +41,19 @@ typedef int (*pe_halt_fn_t)(void *self, unsigned int type);
 static pe_halt_fn_t prev_halt;
 static volatile uint32_t *pshold_va;
 static void pon_arm_shutdown(void);
+/* In the audio kext (kext/msmaudio/hw.c), resolved by address like the
+ * other IO_AUDIO_SYMS. State 3 = blue, latched, otherwise unused. */
+void wt88047_aw2013_set_state(int state);
 
 static int wt_halt_restart(void *self, unsigned int type)
 {
+    /* ENTER first, before any SPMI/QUP write that could stall in the
+     * shutdown context: log line + blue AW2013 are the two markers that
+     * distinguish "never reached haltRestart" (userland/launchd stall)
+     * from "reached it but PS_HOLD did not cut power". A backlight
+     * flash alone proves neither (SpringBoard animates that too). */
     IOLog("msmwt: ENTER halt type=%u\n", type);
+    wt88047_aw2013_set_state(3);
     (void)self;
     /* Drop LCD backlight immediately as visual proof haltRestart was entered. */
     spmi_write(PM8916_SID_0, 0xA346u, 0u);
@@ -285,9 +294,18 @@ static void wt_thread(void *arg, int wr_res)
                 prev_halt = vt[0x374u / 4u];
                 vt[0x374u / 4u] = wt_halt_restart;
                 __asm__ volatile("dsb sy" ::: "memory");
-                IOLog("msmwt: PE halt hooked pe=%08x vt=%08x prev=%08x now=%08x pon_rev=%u ctl=%02x/%02x\n",
+                /* Read back what actually landed: prev/vt have been seen
+                 * in low (kernelcache-offset) form, so want vs now must
+                 * be compared explicitly -- a mismatch means the call
+                 * site does not use the value as written and "no ENTER"
+                 * cannot be told apart from "jumped elsewhere". */
+                uint32_t want = (uint32_t)(uintptr_t)wt_halt_restart;
+                uint32_t now = (uint32_t)(uintptr_t)vt[0x374u / 4u];
+                IOLog("msmwt: PE halt hooked pe=%08x vt=%08x prev=%08x want=%08x now=%08x ok=%d pon_rev=%u ctl=%02x/%02x\n",
                       (uint32_t)(uintptr_t)pe, (uint32_t)(uintptr_t)vt, (uint32_t)(uintptr_t)prev_halt,
-                      (uint32_t)(uintptr_t)vt[0x374u / 4u], pon_rev, c1, c2);
+                      want, now, now == want, pon_rev, c1, c2);
+                if (now != want)
+                    IOLog("msmwt: PE halt vtable readback MISMATCH (offset-form entry?)\n");
             }
         } else {
             IOLog("msmwt: gPlatformExpert is null\n");
