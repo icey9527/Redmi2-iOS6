@@ -1256,7 +1256,7 @@ static void test_xnu_bootargs_and_dt(void)
     k.seg[0].vmaddr = 0x80001000; k.seg[0].vmsize = 0x2CF000;
     strcpy(k.seg[1].name, "__PRELINK_TEXT");
     k.seg[1].vmaddr = 0x80394000; k.seg[1].vmsize = 0x990000;
-    struct xnu_dt_params dp = { 19200000, 1209600000, 42, 0x83400000, 0x1FA400, 0 };
+    struct xnu_dt_params dp = { 19200000, 1209600000, 42, 0x83400000, 0x1FA400, 0, NULL };
     CHECK_EQ(xnu_fix_dt(&a, &p, &k, &dp, NULL), 0);
 
     int mm = adt_find(&a, "/chosen/memory-map");
