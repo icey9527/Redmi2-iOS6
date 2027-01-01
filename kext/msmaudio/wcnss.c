@@ -235,6 +235,7 @@ static int wc_wlan(const struct rpm_bus *b, uint8_t *m, const uint8_t *nv, uint3
  * this firmware answers is not verified yet, and guessing vendor HCI
  * at a running radio is how Wi-Fi dies. Plug headphones in first:
  * the lead is the antenna. */
+#ifdef FM_PROBE
 static void wc_fm_probe(const struct rpm_bus *b, uint8_t *m)
 {
     int want = 0;
@@ -270,6 +271,7 @@ static void wc_fm_probe(const struct rpm_bus *b, uint8_t *m)
     }
     (void)fm;
 }
+#endif
 
 static int wc_go(void)
 {
@@ -374,7 +376,9 @@ static int wc_go(void)
     wc_channels(&b);
     rc = wc_bluetooth(&b, m);
     wc_channels(&b);
+#ifdef FM_PROBE
     wc_fm_probe(&b, m);
+#endif
 #ifdef BT_TEST
     if (!rc)
         return 0;

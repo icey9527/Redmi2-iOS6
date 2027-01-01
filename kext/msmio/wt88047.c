@@ -132,6 +132,7 @@ static int wt_halt_restart(void *self, unsigned int type)
                   ms, pon_type_name(pon_type), ctl, ctl2);
         IODelay(1000);
     }
+    __builtin_unreachable();
 }
 
 static int wait_mask(volatile uint32_t *r, uint32_t mask, uint32_t want)

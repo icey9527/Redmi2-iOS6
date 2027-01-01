@@ -305,7 +305,7 @@ $(OUT)/audio/imports.ld: $(AUDIO_OBJS) $(N94)/kernelcache.patched tools/kimports
 	$(PYTHON) -I tools/kimports.py $(N94)/kernelcache.patched $(OUT)/audio/undefined.txt \
 	    $(OUT)/audio/defined.txt $@ $(AUDIO_EXTRA) `cat $(OUT)/audio/fbsyms.args`
 $(OUT)/msmaudio.elf: $(AUDIO_OBJS) $(OUT)/audio/imports.ld $(KEXT_DIR)/kext.ld
-	$(CC) $(KEXT_CFLAGS) -static -Wl,--gc-sections -Wl,--undefined=hw_ready -Wl,--defsym=KEXT_BASE=$(AUDIO_BASE) -T $(KEXT_DIR)/kext.ld \
+	$(CC) $(KEXT_CFLAGS) -static -Wl,--gc-sections -Wl,--undefined=hw_ready -Wl,--undefined=audio_jack -Wl,--defsym=KEXT_BASE=$(AUDIO_BASE) -T $(KEXT_DIR)/kext.ld \
 	    -Wl,--no-warn-rwx-segments -Wl,--no-enum-size-warning -Wl,-Map=$(OUT)/msmaudio.map $(AUDIO_OBJS) \
 	    $(KEXT_LIBGCC) $(OUT)/audio/imports.ld -o $@
 $(OUT)/msmaudio.kext: $(OUT)/msmaudio.elf tools/mkkext.py
@@ -322,7 +322,7 @@ IO_EXTRA := AppleEmbeddedHIDEventService_gMetaClass=0x8050ab90 AppleEmbeddedHIDE
             AppleEmbeddedHIDEventService_ctor=0x80501fa5 IOHIDEvent_light=0x805003f5 IOHIDEvent_prox=0x8050047d
 IO_FB_SYMS := spmi_read spmi_write rpm_vote msm_readl msm_writel rpm_ldo smd_get smd_set smd_open scan_dev scan_pend scan_alt scan_alt_pipe fb_scanout_fence qup_open qup_xfer
 # and from the audio kext
-IO_AUDIO_SYMS := mic_hook hw_ready mic_volume audio_jack gpu_ramlog slots up_phys show_hook gpu_lock gpu_unlock gpu_retired gpu_last_submitted gpu_bo_new wt88047_aw2013_set_state
+IO_AUDIO_SYMS := mic_hook mic_ring_phys hw_ready mic_volume audio_jack gpu_ramlog slots up_phys show_hook gpu_lock gpu_unlock gpu_retired gpu_last_submitted gpu_bo_new wt88047_aw2013_set_state
 $(OUT)/io:
 	mkdir -p $@
 $(OUT)/io/%.o: $(IO_DIR)/%.c $(wildcard $(IO_DIR)/*.h) $(AUDIO_DIR)/msmaudio.h $(KEXT_DIR)/kern.h $(INC)/soc.h Makefile | $(OUT)/io

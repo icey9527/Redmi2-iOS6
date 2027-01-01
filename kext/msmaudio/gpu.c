@@ -577,7 +577,7 @@ int gpu_hw_standby(int on)
         for (i = 0; i < 500 && (R(GDSCR) & GDSC_PWR_ON); i++)
             IODelay(1);
         h.standby = 1;
-        IOLog("msmgpu: standby collapse (gdsc=%08x pwr_on=%d after %dus, seqno=%u)\n",
+        IOLog("msmgpu: sb %08x/%d %dus #%u\n",
               R(GDSCR), (R(GDSCR) & GDSC_PWR_ON) != 0, i, h.seqno);
         return (R(GDSCR) & GDSC_PWR_ON) ? -3 : 0;
     }
@@ -591,13 +591,13 @@ int gpu_hw_standby(int on)
     if (rc) {
         h.up = 0;
         h.standby = 0;
-        IOLog("msmgpu: standby wake FAILED rc=%d; GPU left down\n", rc);
+        IOLog("msmgpu: sb wake fail %d\n", rc);
         return rc;
     }
     h.fence[0] = h.seqno;
     flush_dcache((uint32_t)(uintptr_t)h.fence, 32, 0);
     h.standby = 0;
-    IOLog("msmgpu: standby wake ok (freq=%u MHz, dropped submits=%u)\n",
+    IOLog("msmgpu: wake %uMHz d=%u\n",
           gpu_hz / 1000000u, h.standby_drops);
     return 0;
 }
@@ -643,7 +643,7 @@ uint32_t gpu_hw_submit(const uint32_t *iova, const uint32_t *ndw, unsigned n)
          * arrive; refuse rather than touch a collapsed GDSC. The
          * frame is lost, the next wake re-inits the CP. */
         if (!h.standby_drops++)
-            IOLog("msmgpu: submit while in standby collapse; dropped\n");
+            IOLog("msmgpu: sb drop\n");
         return 0;
     }
     uint32_t need = n * 4u + SUBMIT_TAIL_DW;
