@@ -9,6 +9,7 @@
 #include "msmfb.h"
 #include "qup.h"
 #include "soc.h"
+#include "standbycore.h"
 #include "tsprobe.h"
 #include "tsuser.h"
 
@@ -275,10 +276,17 @@ int bl_brightness(uint32_t v)
         bl_cur = (uint8_t)v;
         bl_disp_on = 1;
         dsi_panel_power(1);
+        bl_apply((uint8_t)v);
     } else {
+        /* Brightness 0 is a screen-off path of its own (IOHIDDisplay
+         * scaling), separate from RequestPowerChange/bl_power: it
+         * must put the panel to sleep too, or DSI/MDP keep scanning
+         * a dark panel all night. Backlight first, then sleep-in,
+         * same order as bl_power(0); dsi_panel_power is idempotent. */
         bl_disp_on = 0;
+        bl_apply(0u);
+        dsi_panel_power(0);
     }
-    bl_apply((uint8_t)v);
     return 0;
 }
 
@@ -427,13 +435,16 @@ static void ts_thread(void *arg, int wait_result)
         lck_mtx_unlock(s->lock);
     }
     for (unsigned tick = 0;; tick++) {
-        if (touch && (attn_low(b) || s->n || s->vkeys || !(tick & 7u))) {
+        /* Dark: 40 ms period instead of 8 ms (standbycore.h). Buttons
+         * are polled every dark tick (wake latency < ~80 ms) and the
+         * touch report still runs on attention (capacitive Home) or
+         * every other tick, so wake-by-Home keeps working; awake
+         * timing is unchanged. */
+        int on = bl_disp_on;
+        if (touch && (attn_low(b) || s->n || s->vkeys || !(tick & (on ? 7u : 1u))))
             ts_report(s);
-            IOSleep(8);
-        } else {
-            IOSleep(8);
-        }
-        if (!(tick & 1u))
+        IOSleep(standby_ts_poll_ms(on));
+        if (!on || !(tick & 1u))
             poll_buttons(s);
     }
 }

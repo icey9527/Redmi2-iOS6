@@ -94,6 +94,18 @@ uint32_t gpu_last_submitted(void)
     return gpu_hw_submitted();
 }
 
+/* Screen-off GPU collapse/wake, serialised with submits. Called by
+ * the battery thread (hw.c), which watches the backlight state. */
+int gpu_standby_set(int on)
+{
+    if (!g.lock)
+        return -1;
+    gpu_lock();
+    int rc = gpu_hw_standby(on);
+    gpu_unlock();
+    return rc;
+}
+
 /* ---- the pool ---- */
 
 static int pool_set(void *va, uint32_t phys, uint32_t bytes)

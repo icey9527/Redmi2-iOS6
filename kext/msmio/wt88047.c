@@ -360,7 +360,11 @@ static void wt_thread(void *arg, int wr_res)
     IOSleep(4000);
     int halt_hooked = install_halt_hook(1);
     /* Safe screen-aware DVFS: 998.4 MHz (a53pll) when awake, 400 MHz (GPLL0/2) when asleep.
-     * Optional SAW2 S2 stepping (0x40=1.15V <-> 0x38=1.05V) gated by boot-arg dvfs_svs=1. */
+     * SAW2 S2 stepping (0x40=1.15V <-> 0x38=1.05V, the 400 MHz OPP's
+     * rated voltage) is default-on for standby drain; dvfs_svs=0 is
+     * the overnight A/B off switch. Raise-before-boost and
+     * drop-after-slowdown ordering below is unchanged, and a failed
+     * raise holds 400 MHz instead of boosting undervolted. */
     volatile uint32_t *apcs = (volatile uint32_t *)ml_io_map(0x0b011000u, 0x1000u);
     volatile uint32_t *pll = (volatile uint32_t *)ml_io_map(0x0b016000u, 0x1000u);
     volatile uint32_t *saw = (volatile uint32_t *)ml_io_map(0x0b012000u, 0x1000u);
@@ -376,8 +380,9 @@ static void wt_thread(void *arg, int wr_res)
         dvfs_ok = (((m0 >> 8) & 7u) == 5u && l0 == 52u);
         IOLog("msmdvfs: active s2=%02x mux=%08x L=%u ok=%d (400<->998MHz)\n", s2, m0, l0, dvfs_ok);
     }
-    int svs_want = 0;
-    PE_parse_boot_argn("dvfs_svs", &svs_want, sizeof(svs_want));
+    int svs_arg = 0;
+    int svs_parsed = PE_parse_boot_argn("dvfs_svs", &svs_arg, sizeof(svs_arg));
+    int svs_want = svs_parsed ? (svs_arg != 0) : 1;   /* standbycore.h semantics */
     int svs_ok = (svs_want && saw && saw_ver == 0x30000000u && s2 == 0x40u);
 
 #ifndef WT88047

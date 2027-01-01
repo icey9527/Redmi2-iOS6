@@ -60,6 +60,11 @@ void gpu_bus_clocks(uint32_t khz[4]);
 uint32_t gpu_hw_submitted(void);
 void gpu_hw_dump(const char *why);
 int gpu_hw_recover(void);
+int gpu_hw_standby(int on);   /* gpu.c; caller holds gpusvc's lock */
+int gpu_hw_standby_state(void);
+int gpu_standby_set(int on);  /* gpusvc.c locked wrapper (hw.c bat thread) */
+int gpu_retired(uint32_t seq);
+uint32_t gpu_last_submitted(void);
 void gpu_hang_check(void);
 void *gpu_pool_kva(uint32_t phys);
 void gpu_hw_report(void);
