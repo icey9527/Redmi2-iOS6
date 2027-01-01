@@ -558,13 +558,82 @@ static void sd_power_cycle(void)
     IOSleep(20);
 }
 
+/* eMMC bring-up (JEDEC eMMC 4.5/5.0): CMD0 -> CMD1 -> CMD2 -> CMD3(RCA=1)
+ * -> CMD9 -> CMD7 -> 25 MHz -> CMD8 (EXT_CSD) -> CMD6 8-bit/4-bit with
+ * read-back check (falls back to 1-bit on error). */
+static int mmc_init(struct sdhc *h)
+{
+    uint32_t r = 0, ocr = 0, e;
+    uint8_t ext[BLOCK];
+    uint32_t ext_sec = 0;
+
+    cmd(h, 0, 0, SD_RSP_NONE, 0, DIR_NONE, 0, 0);
+    IOSleep(2);
+    for (int i = 0; i < 200; i++) {
+        if (!cmd(h, 1, 0x40FF8080u, SD_RSP_R3, &ocr, DIR_NONE, 0, 0) && (ocr & (1u << 31)))
+            break;
+        IOSleep(10);
+    }
+    if (!(ocr & (1u << 31))) {
+        LOG(h, "eMMC stays busy (CMD1 OCR %08x)", ocr);
+        return -1;
+    }
+    h->mmc = 1;
+    h->byte_addr = !(ocr & (1u << 30));
+    h->rca = 1u;
+    if ((e = cmd(h, 2, 0, SD_RSP_R2, h->cid, DIR_NONE, 0, 0)) ||
+        (e = cmd(h, 3, h->rca << 16, SD_RSP_R1, &r, DIR_NONE, 0, 0))) {
+        LOG(h, "eMMC identification failed (%08x)", e);
+        return -1;
+    }
+    if ((e = cmd(h, 9, h->rca << 16, SD_RSP_R2, h->csd, DIR_NONE, 0, 0))) {
+        LOG(h, "eMMC CSD read failed (%08x)", e);
+        return -1;
+    }
+    if ((e = cmd(h, 7, h->rca << 16, SD_RSP_R1B, &r, DIR_NONE, 0, 0))) {
+        LOG(h, "eMMC select failed (%08x)", e);
+        return -1;
+    }
+    if (set_clock(h, 25000000u))
+        return -1;
+    h->sectors = sd_csd_sectors(h->csd, 1);
+    /* EXT_CSD (512 bytes, polled PIO): required for >2 GiB capacity. */
+    if (!(e = cmd(h, 8, 0, SD_RSP_R1, &r, DIR_READ, 1, ext))) {
+        ext_sec = sd_ext_csd_sectors(ext);
+        if (ext_sec)
+            h->sectors = ext_sec;
+    } else {
+        LOG(h, "eMMC EXT_CSD read failed (%08x)", e);
+    }
+    /* Volatile bus width: try 8-bit then 4-bit, keeping whichever passes EXT_CSD read-back. */
+    static const unsigned widths[2] = { 8u, 4u };
+    unsigned chosen = 1u;
+    for (int i = 0; i < 2; i++) {
+        unsigned w = widths[i];
+        unsigned val = (w == 8u) ? 2u : 1u;
+        if (!cmd(h, 6, sd_mmc_switch_arg(EXT_CSD_BUS_WIDTH, val), SD_RSP_R1B, &r, DIR_NONE, 0, 0) &&
+            !wait_ready(h)) {
+            set_bus_width(h, w);
+            if (!cmd(h, 8, 0, SD_RSP_R1, &r, DIR_READ, 1, ext) &&
+                (!ext_sec || sd_ext_csd_sectors(ext) == ext_sec)) {
+                chosen = w;
+                break;
+            }
+            LOG(h, "eMMC %u-bit read-back failed, falling back", w);
+            set_bus_width(h, 1u);
+        }
+    }
+    h->bus_width = chosen;
+    return 0;
+}
+
 int sdhc_init(struct sdhc *h, int slot)
 {
     uint32_t *desc = h->desc, dp = h->desc_phys, bp = h->dma_phys;
     void *bv = h->dma_va;
     bzero(h, sizeof(*h));
     h->desc = desc, h->desc_phys = dp, h->dma_phys = bp, h->dma_va = bv;
-    if (slot != SDHC_SLOT_SD)                          /* the eMMC (Android's) is never touched */
+    if (slot != SDHC_SLOT_SD && slot != SDHC_SLOT_EMMC)
         return -1;
     h->slot = slot;
     h->hc = slots[slot - 1].hc;
@@ -586,8 +655,8 @@ int sdhc_init(struct sdhc *h, int slot)
         LOG(h, "FAIL: controller_init");
         return -1;
     }
-    if (sd_init(h)) {
-        LOG(h, "FAIL: sd_init");
+    if (slot == SDHC_SLOT_EMMC ? mmc_init(h) : sd_init(h)) {
+        LOG(h, "FAIL: %s", slot == SDHC_SLOT_EMMC ? "mmc_init" : "sd_init");
         return -1;
     }
     if (!h->sectors) {
@@ -639,11 +708,13 @@ int sdhc_read(struct sdhc *h, uint64_t lba, uint32_t count, void *buf)
     return 0;
 }
 
+uint32_t sd_emmc_wmin;
+
 int sdhc_write(struct sdhc *h, uint64_t lba, uint32_t count, const void *buf)
 {
     const uint8_t *p = buf;
-    if (h->slot == SDHC_SLOT_EMMC)
-        return -1;                                     /* never: see the top of this file */
+    if (h->slot == SDHC_SLOT_EMMC && (!sd_emmc_wmin || lba < sd_emmc_wmin))
+        return -1;
     if (lba + count > h->sectors)
         return -1;
     while (count) {

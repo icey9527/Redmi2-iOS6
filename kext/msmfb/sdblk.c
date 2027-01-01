@@ -108,7 +108,34 @@ static void complete(struct storage_completion *c, IOReturn status, uint64_t byt
  * asked for and done, 512-byte blocks read and written, the time spent on them (256
  * timer ticks each), and the timer when the one in hand began (0: none). This kext's
  * slot is full, so the other one does the arithmetic. */
+extern uint32_t sd_emmc_wmin;
 volatile uint32_t sd_stats[6];
+
+#define EMMC_VOFF 2048u
+
+static int emmc_virt(const struct sdblk *b)
+{
+    return b->s.slot == SDHC_SLOT_EMMC && sd_emmc_wmin != 0 &&
+           b->s.h.sectors > (uint64_t)sd_emmc_wmin + 34u;
+}
+
+static uint64_t emmc_slice_sectors(const struct sdblk *b)
+{
+    return b->s.h.sectors - 34u - sd_emmc_wmin;
+}
+
+static uint64_t logical_sectors(const struct sdblk *b)
+{
+    return emmc_virt(b) ? (EMMC_VOFF + emmc_slice_sectors(b)) : b->s.h.sectors;
+}
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
 
 static IOReturn run(struct sdblk *b, struct sd_req *r, int write)
 {
@@ -119,18 +146,44 @@ static IOReturn run(struct sdblk *b, struct sd_req *r, int write)
     IOReturn pr = VCALL(md, VT_MD_PREPARE, IOReturn (*)(void *, uint32_t))(md, 0);
     if (pr != kIOReturnSuccess)
         return pr;
+    int virt = emmc_virt(b);
     IOReturn rc = kIOReturnSuccess;
     for (uint32_t done = 0; done < r->count && rc == kIOReturnSuccess;) {
+        uint64_t vlba = r->block + done;
         uint32_t n = r->count - done < BOUNCE_BLOCKS ? r->count - done : BOUNCE_BLOCKS;
+        if (virt && vlba < EMMC_VOFF && vlba + n > EMMC_VOFF)
+            n = (uint32_t)(EMMC_VOFF - vlba);
         uint32_t off = done * 512u, bytes = n * 512u;
         if (write) {
-            if (IOMemoryDescriptor_readBytes(md, off, b->s.bounce, bytes) != bytes ||
-                sdhc_write(&b->s.h, r->block + done, n, b->s.bounce))
-                rc = kIOReturnIOError;
+            if (virt && vlba < EMMC_VOFF) {
+                rc = kIOReturnNotWritable;
+            } else {
+                uint64_t plba = virt ? ((uint64_t)sd_emmc_wmin + (vlba - EMMC_VOFF)) : vlba;
+                if (IOMemoryDescriptor_readBytes(md, off, b->s.bounce, bytes) != bytes ||
+                    sdhc_write(&b->s.h, plba, n, b->s.bounce))
+                    rc = kIOReturnIOError;
+            }
         } else {
-            if (sdhc_read(&b->s.h, r->block + done, n, b->s.bounce) ||
-                IOMemoryDescriptor_writeBytes(md, off, b->s.bounce, bytes) != bytes)
-                rc = kIOReturnIOError;
+            if (virt && vlba < EMMC_VOFF) {
+                bzero(b->s.bounce, bytes);
+                if (vlba == 0) {
+                    uint8_t *e = b->s.bounce + 446u;
+                    e[1] = 0xFEu; e[2] = 0xFFu; e[3] = 0xFFu;
+                    e[4] = 0xAFu; /* Apple_HFS */
+                    e[5] = 0xFEu; e[6] = 0xFFu; e[7] = 0xFFu;
+                    put_le32(e + 8, EMMC_VOFF);
+                    put_le32(e + 12, (uint32_t)emmc_slice_sectors(b));
+                    b->s.bounce[510] = 0x55u;
+                    b->s.bounce[511] = 0xAAu;
+                }
+                if (IOMemoryDescriptor_writeBytes(md, off, b->s.bounce, bytes) != bytes)
+                    rc = kIOReturnIOError;
+            } else {
+                uint64_t plba = virt ? ((uint64_t)sd_emmc_wmin + (vlba - EMMC_VOFF)) : vlba;
+                if (sdhc_read(&b->s.h, plba, n, b->s.bounce) ||
+                    IOMemoryDescriptor_writeBytes(md, off, b->s.bounce, bytes) != bytes)
+                    rc = kIOReturnIOError;
+            }
         }
         done += n;
     }
@@ -280,11 +333,12 @@ static IOReturn queue(struct sdblk *b, void *md, uint64_t block, uint64_t count,
 {
     if (!b->s.ready)
         return kIOReturnNotReady;
-    if (!md || !count || count > 0x7FFFFFFFu || block + count > b->s.h.sectors)
+    if (!md || !count || count > 0x7FFFFFFFu || block + count > logical_sectors(b))
         return kIOReturnBadArgument;
     uint32_t dir = VCALL(md, VT_MD_GETDIRECTION, uint32_t (*)(void *))(md);
     int write = (dir & kIODirectionOut) && !(dir & kIODirectionIn);
-    if (write && b->s.slot == SDHC_SLOT_EMMC)
+    if (write && b->s.slot == SDHC_SLOT_EMMC &&
+        (emmc_virt(b) ? (block < EMMC_VOFF) : (!sd_emmc_wmin || block < sd_emmc_wmin)))
         return kIOReturnNotWritable;
     struct sd_req *r = IOMalloc(sizeof(*r));
     if (!r)
@@ -337,7 +391,7 @@ static IOReturn sd_success(struct sdblk *b) { return kIOReturnSuccess; }
 static uint32_t sd_formatCaps(const struct sdblk *b, uint64_t *caps, uint32_t max)
 {
     if (caps && max)
-        caps[0] = b->s.h.sectors * 512u;
+        caps[0] = logical_sectors(b) * 512u;
     return 1;
 }
 
@@ -360,7 +414,7 @@ static IOReturn sd_false(struct sdblk *b, uint8_t *v)
 
 static IOReturn sd_maxValid(struct sdblk *b, uint64_t *v)
 {
-    *v = b->s.h.sectors - 1u;
+    *v = logical_sectors(b) - 1u;
     return kIOReturnSuccess;
 }
 
@@ -386,7 +440,7 @@ static IOReturn sd_poll(struct sdblk *b, uint8_t *required, uint8_t *expensive)
 
 static IOReturn sd_writeProtect(struct sdblk *b, uint8_t *v)
 {
-    *v = b->s.slot == SDHC_SLOT_EMMC;
+    *v = b->s.slot == SDHC_SLOT_EMMC && !sd_emmc_wmin;
     return kIOReturnSuccess;
 }
 
@@ -402,6 +456,7 @@ static int sd_start(struct sdblk *b, void *provider)
     b->s.slot = num ? (int)OSNumber_unsigned32BitValue(num) : 0;
     uint32_t mask = 3;
     PE_parse_boot_argn("msmsd", &mask, sizeof(mask));
+    PE_parse_boot_argn("msmsd_emmc_wmin", &sd_emmc_wmin, sizeof(sd_emmc_wmin));
     if ((b->s.slot != SDHC_SLOT_EMMC && b->s.slot != SDHC_SLOT_SD) || !(mask & (1u << (b->s.slot - 1)))) {
         IOLog("msmsd: slot %d off (boot-arg msmsd=%u)\n", b->s.slot, mask);
         IOService_stop(b, provider);
