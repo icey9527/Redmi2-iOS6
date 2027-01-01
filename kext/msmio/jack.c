@@ -1,7 +1,8 @@
 /*
- * Headphones. On this board (Styx, board-id 0x46/0x8300) the sensor hub
+ * Headphones. On surnia (Styx, board-id 0x46/0x8300) the sensor hub
  * watches the jack: the FSA8500 switch other Motorolas have is disabled in
- * its device tree.
+ * its device tree. On WT88047 the PM8916 MBHC block watches it instead
+ * (jackcore.h); the WT88047 half is at the bottom of this file.
  *
  * While something is plugged in, the PM8916's headphone amplifiers play the
  * same stream (left on RX1, right on RX2) and the speaker's is off. iOS is
@@ -12,6 +13,7 @@
 #include "soc.h"
 #include "msmio.h"
 #include "hubcore.h"
+#include "jackcore.h"
 #include "../msmaudio/msmaudio.h"
 
 #define LOG(fmt, ...) IOLog("msmjack: " fmt "\n", ##__VA_ARGS__)
@@ -32,6 +34,7 @@ static void a(uint16_t addr, uint8_t mask, uint8_t v)
 #define C(off) cdc[(off) / 4u]
 static void c(uint32_t off, uint32_t mask, uint32_t v) { C(off) = (C(off) & ~mask) | v; }
 
+#ifndef WT88047
 /* The speaker's level and mute (hw_gain, RX3) for RX1 and RX2. */
 static void follow_volume(void)
 {
@@ -114,6 +117,150 @@ static void jack_thread(void *arg, int wait_result)
         }
     }
 }
+
+
+#else
+/* ---- WT88047: MBHC detection + GPIO8/GPIO117 routing ----
+ * No sensor hub here: detection polls the PM8916 MBHC interrupt status
+ * (jackcore.h), and the output switch is board wiring, not codec pins
+ * alone: speaker = HPH_R -> GPIO117 external amp, headphones = HPH_L/R
+ * -> GPIO8 analog switch. The internal class-D speaker PA registers
+ * (0xf1b0/0xf1b2) that surnia's path toggles are NOT touched. */
+static volatile uint32_t *gpio_hp_sw;   /* GPIO8 */
+static volatile uint32_t *gpio_spk_amp; /* GPIO117 */
+
+static uint8_t ard(uint16_t addr)
+{
+    uint8_t v = 0;
+    if (spmi_read(PM8916_SID_1, addr, &v) && errors++ < 4)
+        LOG("PMIC register %04x read failed", addr);
+    return v;
+}
+
+/* RX1 follows RX2 (hw_gain drives RX2 + RX3; RX1 is headphones-only). */
+static void follow_volume_wt(void)
+{
+    uint32_t v = C(0x07c) & 0xffu, m = C(0x074) & 1u;
+    if ((C(0x05c) & 0xffu) != v)
+        C(0x05c) = v;
+    if ((C(0x054) & 1u) != m)
+        c(0x054, 1u, m);
+}
+
+static void route_wt(int headphones_on)
+{
+    uint32_t mute = C(0x074) & 1u;
+    c(0x054, 1u, 1u);                   /* RX1, RX2 muted while switching */
+    c(0x074, 1u, 1u);
+    IOSleep(10);
+    if (headphones_on) {
+        gpio_spk_amp[1] = 0;            /* speaker amp off first: no crosstalk */
+        C(0x180) = 3u;                  /* RX1 = left */
+        C(0x18c) = 4u;                  /* RX2 = right (speaker path had mono 3) */
+        c(0x020, 3u, 3u);               /* RX1 + RX2 interpolators */
+        a(0xf19b, 0x02, 0x02);          /* HPH_L DAC held in reset */
+        a(0xf19b, 0x08, 0x08);          /* HPH_L DAC enable */
+        a(0xf19b, 0x02, 0);
+        a(0xf197, 0x30, 0x30);          /* HPH_L + HPH_R amplifiers */
+        IOSleep(7);
+        gpio_hp_sw[1] = 2u;             /* analog switch to the jack */
+    } else {
+        gpio_hp_sw[1] = 0;
+        a(0xf197, 0x20, 0);             /* HPH_L amplifier off (HPH_R stays) */
+        a(0xf19b, 0x08, 0);             /* HPH_L DAC off */
+        C(0x18c) = 3u;                  /* RX2 = mono for the speaker amp */
+        c(0x020, 1u, 0);                /* RX1 interpolator off */
+        IOSleep(5);
+        gpio_spk_amp[1] = 2u;
+    }
+    follow_volume_wt();
+    c(0x074, 1u, mute);                 /* restore the mute iOS asked for */
+    c(0x054, 1u, mute);
+    LOG("wt88047 route: %s (hp_sw8=%u spk_amp117=%u rx1conn=%u rx2conn=%u)",
+        headphones_on ? "headphones" : "speaker",
+        (unsigned)(gpio_hp_sw[1] & 1u), (unsigned)(gpio_spk_amp[1] & 1u),
+        (unsigned)C(0x180), (unsigned)C(0x18c));
+}
+
+static void mbhc_setup(void)
+{
+    static const uint16_t mv[5] = { 75, 100, 120, 180, 500 };   /* WT88047 DTS */
+    a(MBHC_DET_CTL_1, 0xff, MBHC_DET_CTL_1_VAL);
+    a(MBHC_DET_CTL_2, 0xff, MBHC_DET_CTL_2_VAL);
+    a(MBHC_DBNC_TIMER, 0xff, MBHC_DBNC_VAL);
+    for (unsigned i = 0; i < 5; i++)
+        a((uint16_t)(MBHC_BTN0_CTL + i), 0xfc, mbhc_btn_vref(mv[i]));
+    a(MBHC_FSM_CTL, 0xff, MBHC_FSM_VAL);
+    a(MBHC_DIG_CLK_CTL, 0x08, 0x08);    /* MBHC clock */
+    LOG("MBHC setup: det1=%02x det2=%02x fsm=%02x rt_sts=%02x result1=%02x",
+        ard(MBHC_DET_CTL_1), ard(MBHC_DET_CTL_2), ard(MBHC_FSM_CTL),
+        ard(MBHC_INT_RT_STS), ard(MBHC_RESULT_1));
+}
+
+static void jack_thread(void *arg, int wait_result)
+{
+    (void)arg;
+    (void)wait_result;
+    for (int i = 0; i < 600 && !hw_ready(); i++)
+        IOSleep(100);
+    cdc = (volatile uint32_t *)ml_io_map(0x0771c000u, 0x1000u);
+    gpio_hp_sw = (volatile uint32_t *)ml_io_map(TLMM_GPIO_CFG(8u), 0x1000u);
+    gpio_spk_amp = (volatile uint32_t *)ml_io_map(TLMM_GPIO_CFG(117u), 0x1000u);
+    if (!hw_ready() || !cdc || !gpio_hp_sw || !gpio_spk_amp) {
+        LOG("wt88047: no audio/maps, jack detection off");
+        return;
+    }
+    mbhc_setup();
+    int force = 0;
+    PE_parse_boot_argn("msmjack", &force, sizeof force);
+    if (force == 1 || force == 2) {     /* route test without detection */
+        LOG("boot-arg msmjack=%d: forcing %s route", force,
+            force == 1 ? "headphones" : "speaker");
+        route_wt(force == 1);
+        audio_jack(force == 1);
+        for (;;)
+            IOSleep(60000);
+    }
+    struct jack_state s = { 0, -1, 0, 0, -1, 0, -1 };
+    uint8_t last_rt = 0xff;
+    for (;;) {
+        IOSleep(100);
+        uint8_t rt = ard(MBHC_INT_RT_STS);
+        if (rt != last_rt) {
+            LOG("MBHC rt_sts %02x -> %02x (switch=%u ins_rem=%u press=%u rel=%u)",
+                last_rt, rt, !!(rt & MBHC_RT_SWITCH), !!(rt & MBHC_RT_INS_REM),
+                !!(rt & MBHC_RT_BTN_PRESS), !!(rt & MBHC_RT_BTN_REL));
+            last_rt = rt;
+        }
+        uint8_t result = (rt & MBHC_RT_BTN_PRESS) ? ard(MBHC_RESULT_1) : 0;
+        switch (jack_sample(&s, rt, result, 3)) {
+        case JACK_EV_INSERT:
+            LOG("headset inserted (%s)", s.headset ? "4-pole headset" : "3-pole headphone");
+            route_wt(1);
+            audio_jack(1);
+            break;
+        case JACK_EV_REMOVE:
+            LOG("headset removed");
+            route_wt(0);
+            audio_jack(0);
+            break;
+        case JACK_EV_BTN_PRESS:
+            /* No HID injection path from this kext yet: log the decoded
+             * button (0 = centre/play-pause on most headsets) so the
+             * mapping can be wired once verified on device. */
+            LOG("headset button %d pressed (result1=%02x)", s.button, result);
+            break;
+        case JACK_EV_BTN_RELEASE:
+            LOG("headset button %d released", s.button);
+            break;
+        default:
+            if (s.in)
+                follow_volume_wt();
+            break;
+        }
+    }
+}
+#endif
 
 void jack_start(void)
 {
