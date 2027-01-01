@@ -265,7 +265,7 @@ $(N94)/kernelcache.display: $(OUT)/kernelcache.msmfb $(OUT)/msmaudio.kext $(OUT)
 # kext/msmfb's kern.h and link script; it imports from the kernel only.
 AUDIO_BASE := 0x80ae9000
 AUDIO_DIR  := kext/msmaudio
-AUDIO_C    := kmod.c audio.c hw.c cpu.c gpu.c gpusvc.c gpuuc.c smmu.c import.c $(if $(WCN)$(WIFI),wcnsscore.c wlancore.c a80211.c wpa.c btcore.c)
+AUDIO_C    := kmod.c audio.c hw.c cpu.c gpu.c gpusvc.c gpuuc.c smmu.c import.c $(if $(WCN)$(WIFI),wcnsscore.c wlancore.c a80211.c wpa.c btcore.c fmcore.c)
 AUDIO_OBJS := $(addprefix $(OUT)/audio/,$(AUDIO_C:.c=.o))
 # IOAudio2Family 1.0 (no symbol table): IOAudio2Device's gMetaClass, vtable
 # symbol and constructor, and the family's format/stream dictionary builders
@@ -413,6 +413,11 @@ $(OUT)/host/test_vibcore: tests/host/test_vibcore.c kext/msmio/vibcore.c kext/ms
 	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -Ikext/msmio tests/host/test_vibcore.c kext/msmio/vibcore.c -o $@
 
+$(OUT)/host/test_fmcore: tests/host/test_fmcore.c kext/msmaudio/fmcore.c kext/msmaudio/fmcore.h
+	mkdir -p $(OUT)/host
+	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -Ikext/msmaudio tests/host/test_fmcore.c kext/msmaudio/fmcore.c -o $@
+
 $(OUT)/host/test_tempcore: tests/host/test_tempcore.c kext/msmio/tempcore.c kext/msmio/tempcore.h
 	mkdir -p $(OUT)/host
 	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -474,7 +479,7 @@ MAC_TESTS := $(if $(PORTABLE),,$(OUT)/host/test_convert $(OUT)/host/test_h2isp)
 test: $(OUT)/host/test_host $(OUT)/host/test_mon $(OUT)/host/mon_render $(OUT)/host/test_fbcore $(OUT)/host/test_sdcore \
       $(OUT)/host/test_aes $(OUT)/host/test_tscore $(OUT)/host/test_tsprobe $(OUT)/host/test_rpmcore $(OUT)/host/test_hidcore \
       $(OUT)/host/test_wcnsscore $(OUT)/host/test_wlancore $(OUT)/host/test_a80211 $(OUT)/host/test_wpa $(OUT)/host/test_pixconv \
-      $(OUT)/host/test_btcore $(OUT)/host/test_hubcore $(OUT)/host/test_vibcore $(OUT)/host/test_tempcore $(OUT)/host/test_ipccore \
+      $(OUT)/host/test_btcore $(OUT)/host/test_hubcore $(OUT)/host/test_vibcore $(OUT)/host/test_fmcore $(OUT)/host/test_tempcore $(OUT)/host/test_ipccore \
       $(MAC_TESTS) $(OUT)/host/test_bc3
 	$(PYTHON) -I tests/make_fixtures.py $(OUT)/host
 	$(OUT)/host/test_host $(OUT)/host
@@ -495,6 +500,7 @@ test: $(OUT)/host/test_host $(OUT)/host/test_mon $(OUT)/host/mon_render $(OUT)/h
 	$(OUT)/host/test_btcore
 	$(OUT)/host/test_hubcore
 	$(OUT)/host/test_vibcore
+	$(OUT)/host/test_fmcore
 	$(OUT)/host/test_tempcore
 	$(OUT)/host/test_ipccore
 	$(if $(PORTABLE),,$(OUT)/host/test_convert)

@@ -16,6 +16,7 @@
 #endif
 #include "rpmcore.h"
 #include "wcnsscore.h"
+#include "fmcore.h"
 uint32_t msm_readl(uint32_t phys);
 void msm_writel(uint32_t v, uint32_t phys);
 
@@ -226,6 +227,50 @@ static int wc_wlan(const struct rpm_bus *b, uint8_t *m, const uint8_t *nv, uint3
     return WCN_ETIMEOUT;
 }
 
+/* FM probe (boot-arg msmfm=1, default off so Wi-Fi/BT bring-up is
+ * untouched): the WCN3620 has an FM receiver (fmcore.h), which Android
+ * drives over the SMD channel APPS_FM. This only checks that the
+ * channel exists in this firmware and opens, and listens briefly for
+ * anything unsolicited. No Iris commands are sent: the command set
+ * this firmware answers is not verified yet, and guessing vendor HCI
+ * at a running radio is how Wi-Fi dies. Plug headphones in first:
+ * the lead is the antenna. */
+static void wc_fm_probe(const struct rpm_bus *b, uint8_t *m)
+{
+    int want = 0;
+    PE_parse_boot_argn("msmfm", &want, sizeof want);
+    if (want != 1)
+        return;
+    struct fm_state fm;
+    fm_init(&fm);
+    struct smd_chan c;
+    int rc;
+    for (int t = 0; (rc = wcn_find(b, "APPS_FM", &c)) && t < 50; t++)
+        IOSleep(100);
+    if (rc) {
+        wc_log("FM: no APPS_FM channel in this firmware", rc);
+        return;
+    }
+    gpu_ramlog("WCNSS: FM: APPS_FM channel found\n");
+    if ((rc = smd_open(b, &c, 3000))) {
+        wc_log("FM: APPS_FM did not open", rc);
+        return;
+    }
+    gpu_ramlog("WCNSS: FM: APPS_FM open; listening 2 s for unsolicited data\n");
+    rc = wcn_recv(b, &c, m, 260, 2000);
+    if (rc > 0) {
+        char l[128];
+        int at = snprintf(l, sizeof l, "WCNSS: FM: %d unsolicited bytes:", rc);
+        for (int i = 0; i < rc && i < 16; i++)
+            at += snprintf(l + at, sizeof l - (uint32_t)at, " %02x", m[i]);
+        snprintf(l + at, sizeof l - (uint32_t)at, "\n");
+        gpu_ramlog(l);
+    } else {
+        wc_log("FM: nothing unsolicited (expected; commands come next)", rc);
+    }
+    (void)fm;
+}
+
 static int wc_go(void)
 {
     static const struct rpm_bus b = { wc_rd, wc_wr, wc_ring, wc_nap, 0x86300000u, 0x100000u, 0x60000u, 0x8000u };
@@ -329,6 +374,7 @@ static int wc_go(void)
     wc_channels(&b);
     rc = wc_bluetooth(&b, m);
     wc_channels(&b);
+    wc_fm_probe(&b, m);
 #ifdef BT_TEST
     if (!rc)
         return 0;
