@@ -60,7 +60,10 @@ static void lut_make(struct tone *t)
             g = 0.75f * g + 0.25f * g * g * (3 - 2 * g);
             curve[i] = (uint8_t)(g * 255.0f + 0.5f);
         }
-    const uint32_t gain[4] = { 256, t->wr, t->wb, 256 };
+    uint32_t gain[4];                   /* by colour, not by position: the enum order differs per sensor */
+    gain[P_GR] = gain[P_GB] = 256;
+    gain[P_R] = t->wr;
+    gain[P_B] = t->wb;
     for (int p = 0; p < 4; p++)
         for (uint32_t v = 0; v < 1024; v++) {
             uint32_t x = v <= BLACK ? 0 : (v - BLACK) * gain[p] / 60u;     /* 256 * 959 / 60 = 4092 */

@@ -4,7 +4,8 @@
     campresets.py ORIGINAL OUT
 
 Rewrites the 4S's AVCaptureSession.plist (MediaToolbox.framework/N94) for the
-plug-in user/h2isp: rear 1280 x 960, front 640 x 480, one pixel format, and
+plug-in user/h2isp: WT88047 rear only, 1632 x 1224 (the front device is
+dropped until its sensor answers), one pixel format, and
 sensor, capture and preview the same everywhere and not turned, so that
 Celestial does not need the 4S's scaler. Flash, torch, HDR, focus points,
 stabilization and face detection by hardware are not there. An exposure point

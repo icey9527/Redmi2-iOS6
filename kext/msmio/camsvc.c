@@ -484,6 +484,8 @@ static int svc_start(void *s, void *provider)
     cs.spin = IOLockAlloc();
     cs.lock = IOLockAlloc();
     cs.half = IOMallocContiguous(HALF_BYTES, 4096, &cs.half_phys);      /* now: later there may be no such piece */
+    IOLog("msmcam: %u picture buffers of %u bytes at %08x%s\n", NBUF, HALF_BYTES / NBUF, cs.half_phys,
+          cs.half ? "" : " FAILED: no preview until this fits");
     if (cs.half) {
         bzero(cs.half, HALF_BYTES);
         flush_dcache((uint32_t)(uintptr_t)cs.half, HALF_BYTES, 0);

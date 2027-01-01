@@ -178,6 +178,26 @@ static int sensor_read(uint8_t addr7, uint16_t reg, uint16_t *v)
     return 0;
 }
 
+#ifdef WT88047
+/* The same, for a sensor whose registers have eight-bit addresses (GC2355):
+ * two bytes from `reg`, so 0xf0 gives the chip ID 0x2355 if it increments. */
+static int sensor_read8(uint8_t addr7, uint8_t reg, uint16_t *v)
+{
+    wr(C(LOAD(0)), CMD_PARAM | (uint32_t)addr7 << 4);
+    wr(C(LOAD(0)), CMD_WRITE | 1u << 4 | (uint32_t)reg << 8);
+    wr(C(LOAD(0)), CMD_REPORT | 1u << 8);
+    if (cci_run(0, ST_REPORT0))
+        return -1;
+    wr(C(LOAD(1)), CMD_PARAM | (uint32_t)addr7 << 4);
+    wr(C(LOAD(1)), CMD_READ | 2u << 4);
+    if (cci_run(1, ST_READ) || rd(C(0x11c)) != 1)
+        return -2;
+    uint32_t w = rd(C(0x118));
+    *v = (uint16_t)((w >> 8 & 0xffu) << 8 | (w >> 16 & 0xffu));
+    return 0;
+}
+#endif
+
 /* ---- the sensors ---- */
 
 static void all_off(void)
@@ -271,6 +291,79 @@ static void ask(int cam, const char *name, uint16_t want)
     sensor_power(cam, 0);
 }
 
+#ifdef WT88047
+/* The front sensor has never answered on this phone. Batches differ: OV2680 at
+ * 0x36, OV2680 at 0x10 (the rear sensor's address: it is off by now, so an
+ * answer there is the front one's), GC2355 at 0x3c with eight-bit registers,
+ * OV7695 at 0x42. Power order is the Android blob's, with MCLK last, which
+ * the earlier probe (MCLK first) did not follow; if nothing answers, the
+ * GC2355 order (clock first, reset, supplies, standby) is tried as well.
+ * Only the ID is asked: no stream is made of it yet (h2isp is rear-only). */
+static int front_scan(const char *round)
+{
+    static const struct { uint8_t addr; uint16_t reg, want; int wide; } t[] = {
+        { 0x36, 0x300a, 0x2680, 1 },            /* ov2680_skuhf */
+        { 0x10, 0x300a, 0x2680, 1 },            /* ov2680_5987fhq; rear is silent */
+        { 0x3c, 0x00f0, 0x2355, 0 },            /* gc2355_8916 */
+        { 0x42, 0x300a, 0x7695, 1 },            /* ov7695, from the stock tree */
+    };
+    for (uint32_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        uint16_t id = 0;
+        int rc = cci_reset(0) ? -3
+               : t[i].wide ? sensor_read(t[i].addr, t[i].reg, &id)
+                           : sensor_read8(t[i].addr, (uint8_t)t[i].reg, &id);
+        LOG("front %s: %02x reg %04x rc=%d id=%04x status=%08x%s", round, t[i].addr, t[i].reg,
+            rc, id, last_status, !rc && id == t[i].want ? " AS EXPECTED" : !rc ? " answered, unexpected" : "");
+        if (!rc && id == t[i].want) {
+            cs.id[CAM_FRONT] = id;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void front_probe(void)
+{
+    /* blob order: vdig, vana (vio is the shared 1.8 V domain), standby
+     * low then high, reset low then high, MCLK1 last, then wait. L2 is
+     * voted at 1.2 V here: the EEPROM node in the stock tree says 2.1 V
+     * for the same rail, and a front sensor left at that would not answer. */
+    rpm_ldo(6, 1800000u, 100u, 1);
+    rpm_ldo(2, 1200000u, 10u, 1);
+    IOSleep(5);
+    rpm_ldo(17, 2850000u, 10u, 1);
+    IOSleep(5);
+    clocks_on();
+    wr(PIN(P_MCLK1, 0), 1u << 2);               /* MCLK1: function 1, 2 mA, no pull */
+    out(P_FRONT_STANDBY, 0, 5);
+    out(P_FRONT_STANDBY, 1, 10);
+    out(P_FRONT_RESET, 0, 5);
+    out(P_FRONT_RESET, 1, 10);
+    if (rcg(0x53000, 1, 1, 3, 100))             /* MCLK1: GPLL0 800M * 3 / 100 = 24.0 MHz */
+        rcg(0x53000, 0, 0, 0, 0);
+    branch(0x53018, 1);
+    IOSleep(10);
+    if (!front_scan("blob")) {
+        /* GC2355's order, clock already running: standby and reset low,
+         * supplies again, reset high, then standby high. */
+        out(P_FRONT_STANDBY, 0, 0);
+        out(P_FRONT_RESET, 0, 5);
+        rpm_ldo(2, 1200000u, 10u, 1);
+        rpm_ldo(17, 2850000u, 10u, 1);
+        IOSleep(5);
+        out(P_FRONT_RESET, 1, 1);
+        out(P_FRONT_STANDBY, 1, 10);
+        front_scan("gc2355");
+    }
+    LOG("front: chip ID %04x", cs.id[CAM_FRONT]);
+    out(P_FRONT_STANDBY, 0, 0);
+    out(P_FRONT_RESET, 0, 2);
+    branch(0x53018, 0);
+    clocks_off();
+    rpm_ldo(2, 1200000u, 0, 0);                 /* L6/L17 are shared: never off */
+}
+#endif
+
 /* Is supply Ln on? From the PMIC itself: 1 on, 0 off, -1 not known. */
 static int ldo_is_on(unsigned n)
 {
@@ -295,6 +388,7 @@ static void cam_thread(void *arg, int wait_result)
         wr(PIN(P_MCLK0, 0), 1u << 2);
 #ifdef WT88047
         ask(CAM_REAR, "rear ov8865", 0x8865);
+        front_probe();          /* rear is off again: its 0x10 cannot mask a front OV2680 */
         LOG("supplies: L2=%d L6=%d L10=%d L17=%d", ldo_is_on(2), ldo_is_on(6), ldo_is_on(10), ldo_is_on(17));
 #else
         wr(PIN(P_MCLK1, 0), 1u << 2);
