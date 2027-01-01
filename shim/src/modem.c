@@ -15,12 +15,12 @@
 #include "smp.h"
 #include "wcnsscore.h"
 #include "modem.h"
+#include "modemcore.h"
 
-#define MSS_MEM      0x86800000u        /* modem_adsp_region, up to the Wi-Fi firmware's */
-#define MSS_MEM_SIZE 0x05500000u
-#define MBA_MEM      0x8f000000u        /* free: above the loaded kernel, below fastboot's buffer */
-#define META_MEM     0x8f100000u
-#define MBA_MAX      0x00100000u
+#define MSS_MEM      MSS_MEM_BASE       /* modemcore.h owns the layout */
+#define MBA_MEM      MSS_MBA_MEM
+#define META_MEM     MSS_META_MEM
+#define MBA_MAX      MSS_STAGE_SIZE
 
 #define Q6           0x04080000u
 #define Q6_RESET     (Q6 + 0x014u)
@@ -146,6 +146,20 @@ static int start(const struct payload *pl)
         klog(CON_BAD, "modem: bad .mdt (%d)\n", rc);
         return -2;
     }
+    /* Layout guard (modemcore.c): wcnss_stage() already ran, so a modem
+     * segment reaching the WCNSS region would copy over the staged
+     * Wi-Fi firmware. Log the real span every boot and refuse that
+     * start (-10) instead; moving WCN is checklist-only, not this
+     * batch (docs/MODEM-PLAN.md). A span that merely ends past
+     * WCN_MEM_BASE in a hole is fine: the check is per segment. */
+    uint32_t layout = modem_fixed_check(WCN_MEM_BASE, WCN_MEM_SIZE);
+    for (unsigned i = 0; i < p.n; i++)
+        layout |= modem_seg_check(p.seg[i].phys, p.seg[i].mem, WCN_MEM_BASE, WCN_MEM_SIZE);
+    klog(layout ? CON_BAD : CON_NORMAL,
+         "modem: probe span %08x+%x (%u segs, linked %08x) wcn %08x+%x layout=%x\n",
+         MSS_MEM, p.size, p.n, p.lo, WCN_MEM_BASE, WCN_MEM_SIZE, layout);
+    if (layout)
+        return -10;
     char name[] = "modem.b00";
     for (unsigned i = 0; i < p.n; i++) {
         seg_name(name, p.seg[i].index);
@@ -217,12 +231,14 @@ int modem_start(const struct payload *pl)
     if (!pl)
         return -1;
     int rc = start(pl);
-    if (rc <= -5) {
+    if (rc <= -5 && rc != -10) {        /* -10 never left reset: nothing to undo */
         uint32_t lr0 = 0, lresp = 0;
-        pil_legacy_call(10u, 1u, 0, 0, 1u, &lr0, &lresp); /* back into reset */
+        uint32_t rr = pil_legacy_call(10u, 1u, 0, 0, 1u, &lr0, &lresp); /* back into reset */
+        klog(rr ? CON_BAD : CON_NORMAL, "modem: reset-back leg %x(%x:%x)\n", rr, lr0, lresp);
     } else if (!rc)
         writel(MODEM_STARTED_MAGIC, MODEM_STARTED);
-    klog(rc ? CON_BAD : CON_GOOD, "modem: %s (%d) after %u ms\n", rc ? "not started" : "running", rc,
+    klog(rc ? CON_BAD : CON_GOOD, "modem: %s (%d %s) after %u ms\n",
+         rc ? "not started" : "running", rc, modem_stage_name(rc),
          ((uint32_t)timer_us() - t) / 1000u);
     return rc;
 }
