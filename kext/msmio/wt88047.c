@@ -8,6 +8,7 @@
 #include "kern.h"
 #include "soc.h"
 #include "msmio.h"
+#include "poncore.h"
 
 struct kmod_info {
     struct kmod_info *next;
@@ -35,40 +36,102 @@ __attribute__((used)) struct kmod_info kmod_info = {
 };
 
 /* ---- 1. Real Shutdown / Restart via gPlatformExpert vtable +0x374 (IOPlatformExpert::haltRestart) ---- */
-/* Verified from _PEHaltRestart (0x802631fc): loads *(0x8031d204), calls vt[0x374/4](self, type). */
+/* Verified from _PEHaltRestart (0x802631fc): loads *(0x8031d204), calls vt[0x374/4](self, type).
+ *
+ * The chain that reaches here (docs/SHUTDOWN-PLAN.md): slide-to-power-off
+ * -> SpringBoard -> launchd tears down userland (sync/unmount happen
+ * there and in XNU, before this callback; nothing here may sleep on a
+ * filesystem lock) -> reboot(RB_HALT) -> PEHaltRestart(kPEHaltCPU)
+ * -> IOPMrootDomain driver notification -> haltRestart. So by the time
+ * this runs, the only job left is the hardware: arm the PM8916 PON type
+ * (shutdown vs hard reset, poncore.h) and drop PS_HOLD. Never return:
+ * returning lets the caller halt the CPUs with the panel lit, which is
+ * the "fake shutdown" this replaces. */
 static void *const *const g_pe_slot = (void *const *)0x8031d204u;
 typedef int (*pe_halt_fn_t)(void *self, unsigned int type);
 static pe_halt_fn_t prev_halt;
 static volatile uint32_t *pshold_va;
-static void pon_arm_shutdown(void);
+static uint8_t pon_rev;
+static volatile int halt_entered;
+/* In the audio kext (kext/msmaudio/hw.c), resolved by address like the
+ * other IO_AUDIO_SYMS. State 3 = blue, latched, otherwise unused. */
+void wt88047_aw2013_set_state(int state);
+
+/* Arm the PON type and read it back. Returns pon_armed_ok() on the
+ * readback; ctl_out and ctl2_out get the readback either way. */
+static int pon_arm(uint8_t pon_type, uint8_t *ctl_out, uint8_t *ctl2_out)
+{
+    uint8_t ctl = 0, ctl2 = 0;
+    spmi_read(PM8916_SID_0, PON_CTL_ADDR, &ctl);
+    spmi_read(PM8916_SID_0, PON_CTL2_ADDR, &ctl2);
+    struct pon_step steps[3];
+    unsigned n = pon_arm_plan(pon_rev, ctl, ctl2, pon_type, steps);
+    for (unsigned i = 0; i < n; i++) {
+        spmi_write(PM8916_SID_0, steps[i].addr, steps[i].value);
+        if (steps[i].delay_us_after)
+            IODelay(steps[i].delay_us_after);
+    }
+    spmi_read(PM8916_SID_0, PON_CTL_ADDR, &ctl);
+    spmi_read(PM8916_SID_0, PON_CTL2_ADDR, &ctl2);
+    *ctl_out = ctl;
+    *ctl2_out = ctl2;
+    return pon_armed_ok(pon_rev, ctl, ctl2, pon_type);
+}
 
 static int wt_halt_restart(void *self, unsigned int type)
 {
-    IOLog("msmwt: ENTER halt type=%u\n", type);
+    uint8_t pon_type = pon_type_for_pe(type);
+    /* ENTER first, before any SPMI write that could stall in the
+     * shutdown context: the log line plus the blue AW2013 latch are
+     * the two markers that distinguish "never reached haltRestart"
+     * (userland/launchd stall -- the slide-to-power-off symptom so
+     * far) from "reached it but PS_HOLD did not cut power". A
+     * backlight flash alone proves neither; SpringBoard animates
+     * that too, and the battery thread must not repaint over blue. */
+    IOLog("msmwt: ENTER halt type=%u pon=%s (%u) reentry=%d\n", type,
+          pon_type_name(pon_type), pon_type, halt_entered);
+    wt88047_aw2013_set_state(3);
+    halt_entered = 1;
     (void)self;
     /* Drop LCD backlight immediately as visual proof haltRestart was entered. */
     spmi_write(PM8916_SID_0, 0xA346u, 0u);
-    if (pshold_va) {
-        if (type == 1u || type == 4u) {
-            uint8_t c1 = 0, c2 = 0;
-            spmi_read(PM8916_SID_0, PON_PS_HOLD_RST_CTL2, &c2);
-            spmi_write(PM8916_SID_0, PON_PS_HOLD_RST_CTL2, (uint8_t)(c2 & ~PON_PS_HOLD_ENABLE));
-            IODelay(500);
-            spmi_read(PM8916_SID_0, PON_PS_HOLD_RST_CTL, &c1);
-            spmi_write(PM8916_SID_0, PON_PS_HOLD_RST_CTL, (uint8_t)((c1 & ~0x0fu) | PON_RESET_HARD));
-            spmi_write(PM8916_SID_0, PON_PS_HOLD_RST_CTL2, (uint8_t)((c2 & ~PON_PS_HOLD_ENABLE) | PON_PS_HOLD_ENABLE));
-        } else {
-            pon_arm_shutdown();
-        }
-        IODelay(500);
-        /* Never return to prev_halt / never let backlight come back on. */
-        for (;;) {
-            *pshold_va = 0u;
-            __asm__ volatile("dsb sy" ::: "memory");
-            IODelay(1000);
-        }
+    /* Re-arm in the callback, not only at boot: nothing between boot
+     * and now (battery thread, watchdog setup, a restart attempt) may
+     * leave a different type armed. Verify by readback, retry once,
+     * then drop PS_HOLD regardless -- a wrong-type power cut still
+     * beats returning to a lit, halted machine. */
+    uint8_t ctl = 0, ctl2 = 0;
+    int armed = pon_arm(pon_type, &ctl, &ctl2);
+    if (!armed)
+        armed = pon_arm(pon_type, &ctl, &ctl2);
+    IOLog("msmwt: PON armed=%d rev=%u ctl=%02x/%02x pshold=%08x\n", armed, pon_rev,
+          ctl, ctl2, (uint32_t)(uintptr_t)pshold_va);
+    if (!pshold_va) {
+        /* The hook is only installed after the mapping succeeds (see
+         * install_halt_hook), so this is belt-and-braces. AppleARMPE's
+         * haltRestart cannot cut power on MSM8916; call it anyway,
+         * then stay here, marked, rather than resuming a system that
+         * believes it powered off. */
+        IOLog("msmwt: no PS_HOLD mapping; cannot cut power\n");
+        if (prev_halt)
+            prev_halt(self, type);
+        for (;;)
+            IODelay(1000000);
     }
-    return prev_halt ? prev_halt(self, type) : -1;
+    IODelay(500);
+    /* Drop PS_HOLD and never return. If the PMIC has not cut power
+     * after a few seconds the writes are being ignored (wrong VA,
+     * PON not actually armed): say so in the log at widening
+     * intervals instead of freezing silently -- that log line, with
+     * the blue LED still lit, is the on-device signature. */
+    for (unsigned ms = 0;; ms++) {
+        *pshold_va = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (ms == 2000 || ms == 5000 || ms == 15000)
+            IOLog("msmwt: still alive %ums after PS_HOLD drop (pon=%s ctl=%02x/%02x)\n",
+                  ms, pon_type_name(pon_type), ctl, ctl2);
+        IODelay(1000);
+    }
 }
 
 static int wait_mask(volatile uint32_t *r, uint32_t mask, uint32_t want)
@@ -217,26 +280,6 @@ __attribute__((unused)) static int cci_read8(uint8_t addr7, uint8_t reg, uint16_
 
 #endif
 
-static uint8_t pon_rev;
-
-static void pon_arm_shutdown(void)
-{
-    uint8_t c1 = 0, c2 = 0;
-    if (pon_rev == 0) {
-        spmi_read(PM8916_SID_0, PON_PS_HOLD_RST_CTL, &c1);
-        spmi_write(PM8916_SID_0, PON_PS_HOLD_RST_CTL, (uint8_t)(c1 & ~PON_PS_HOLD_ENABLE));
-        IODelay(500);
-        spmi_write(PM8916_SID_0, PON_PS_HOLD_RST_CTL, (uint8_t)(PON_PS_HOLD_ENABLE | PON_RESET_SHUTDOWN));
-    } else {
-        spmi_read(PM8916_SID_0, PON_PS_HOLD_RST_CTL2, &c2);
-        spmi_write(PM8916_SID_0, PON_PS_HOLD_RST_CTL2, (uint8_t)(c2 & ~PON_PS_HOLD_ENABLE));
-        IODelay(500);
-        spmi_read(PM8916_SID_0, PON_PS_HOLD_RST_CTL, &c1);
-        spmi_write(PM8916_SID_0, PON_PS_HOLD_RST_CTL, (uint8_t)((c1 & ~0x0fu) | PON_RESET_SHUTDOWN));
-        spmi_write(PM8916_SID_0, PON_PS_HOLD_RST_CTL2, (uint8_t)((c2 & ~PON_PS_HOLD_ENABLE) | PON_PS_HOLD_ENABLE));
-    }
-}
-
 #ifndef WT88047
 static int ldo_on(unsigned n)
 {
@@ -265,34 +308,57 @@ static int s2_step(volatile uint32_t *saw, uint8_t want)
     return 0;
 }
 
+/* Map PS_HOLD, pre-arm PON for shutdown (so any PS_HOLD drop, panic
+ * included, powers off rather than reboot-looping until a restart
+ * re-arms it), and hook haltRestart. Returns 1 once hooked. Called
+ * once after boot and retried from the DVFS loop until it succeeds:
+ * the old one-shot version silently left the machine with no real
+ * power-off at all if the mapping or gPlatformExpert was not ready
+ * 4 s in. `loud` logs failures; retries stay quiet. */
+static int install_halt_hook(int loud)
+{
+    if (!pshold_va)
+        pshold_va = (volatile uint32_t *)ml_io_map(MSM_PSHOLD, 0x1000u);
+    if (!pshold_va) {
+        if (loud)
+            IOLog("msmwt: PS_HOLD map failed; halt hook not installed (retrying)\n");
+        return 0;
+    }
+    void *pe = *g_pe_slot;
+    pe_halt_fn_t *vt = pe ? *(pe_halt_fn_t **)pe : 0;
+    if (!vt) {
+        if (loud)
+            IOLog("msmwt: gPlatformExpert/vtable null (pe=%08x); halt hook deferred\n",
+                  (uint32_t)(uintptr_t)pe);
+        return 0;
+    }
+    spmi_read(PM8916_SID_0, 0x801u, &pon_rev); /* PON revision: enable-bit home */
+    uint8_t ctl = 0, ctl2 = 0;
+    int armed = pon_arm(PON_TYPE_SHUTDOWN, &ctl, &ctl2);
+    prev_halt = vt[0x374u / 4u];
+    vt[0x374u / 4u] = wt_halt_restart;
+    __asm__ volatile("dsb sy" ::: "memory");
+    /* Read back what actually landed: prev/vt have been seen in low
+     * (kernelcache-offset) form, so want vs now must be compared
+     * explicitly -- a mismatch means the call site does not use the
+     * value as written and "no ENTER" cannot be told apart from
+     * "jumped elsewhere". */
+    uint32_t want = (uint32_t)(uintptr_t)wt_halt_restart;
+    uint32_t now = (uint32_t)(uintptr_t)vt[0x374u / 4u];
+    IOLog("msmwt: PE halt hooked pe=%08x vt=%08x prev=%08x want=%08x now=%08x ok=%d pon_rev=%u armed=%d ctl=%02x/%02x\n",
+          (uint32_t)(uintptr_t)pe, (uint32_t)(uintptr_t)vt, (uint32_t)(uintptr_t)prev_halt,
+          want, now, now == want, pon_rev, armed, ctl, ctl2);
+    if (now != want)
+        IOLog("msmwt: PE halt vtable readback MISMATCH (offset-form entry?)\n");
+    return 1;
+}
+
 static void wt_thread(void *arg, int wr_res)
 {
     (void)arg;
     (void)wr_res;
     IOSleep(4000);
-    pshold_va = (volatile uint32_t *)ml_io_map(MSM_PSHOLD, 0x1000u);
-    if (pshold_va) {
-        /* Cloud-verified PON revision check + masked RMW pre-arm for real shutdown. */
-        uint8_t c1 = 0, c2 = 0;
-        spmi_read(PM8916_SID_0, 0x801u, &pon_rev);
-        pon_arm_shutdown();
-        spmi_read(PM8916_SID_0, PON_PS_HOLD_RST_CTL, &c1);
-        spmi_read(PM8916_SID_0, PON_PS_HOLD_RST_CTL2, &c2);
-        void *pe = *g_pe_slot;
-        if (pe) {
-            pe_halt_fn_t *vt = *(pe_halt_fn_t **)pe;
-            if (vt) {
-                prev_halt = vt[0x374u / 4u];
-                vt[0x374u / 4u] = wt_halt_restart;
-                __asm__ volatile("dsb sy" ::: "memory");
-                IOLog("msmwt: PE halt hooked pe=%08x vt=%08x prev=%08x now=%08x pon_rev=%u ctl=%02x/%02x\n",
-                      (uint32_t)(uintptr_t)pe, (uint32_t)(uintptr_t)vt, (uint32_t)(uintptr_t)prev_halt,
-                      (uint32_t)(uintptr_t)vt[0x374u / 4u], pon_rev, c1, c2);
-            }
-        } else {
-            IOLog("msmwt: gPlatformExpert is null\n");
-        }
-    }
+    int halt_hooked = install_halt_hook(1);
     /* Safe screen-aware DVFS: 998.4 MHz (a53pll) when awake, 400 MHz (GPLL0/2) when asleep.
      * Optional SAW2 S2 stepping (0x40=1.15V <-> 0x38=1.05V) gated by boot-arg dvfs_svs=1. */
     volatile uint32_t *apcs = (volatile uint32_t *)ml_io_map(0x0b011000u, 0x1000u);
@@ -438,6 +504,8 @@ static void wt_thread(void *arg, int wr_res)
     int low_freq = 0, off_streak = 0;
     for (unsigned n = 0;; n++) {
         IOSleep(low_freq ? 2000 : 500);
+        if (!halt_hooked)
+            halt_hooked = install_halt_hook(0);
 #ifndef WT88047
         if (n == 20)
             IOLog("%s\n", front_rep);

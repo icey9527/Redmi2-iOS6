@@ -634,16 +634,24 @@ static int q6_write2(uint8_t addr, uint8_t reg, uint8_t val)
 static volatile int led_ready;
 static int led_last_state = -1;
 
-/* state: 0 = unplugged (OFF), 1 = charging (RED), 2 = full on charger (GREEN) */
+/* state: 0 = unplugged (OFF), 1 = charging (RED), 2 = full on charger
+ * (GREEN), 3 = haltRestart entered (BLUE, latched: the battery thread
+ * must not repaint over the shutdown marker; blue is otherwise unused,
+ * so seeing it proves wt_halt_restart ran, unlike a backlight flash). */
+static volatile int led_halt_latched;
 void wt88047_aw2013_set_state(int state)
 {
     if (!led_ready || !q6_va || state == led_last_state)
         return;
+    if (led_halt_latched && state != 3)
+        return;
+    if (state == 3)
+        led_halt_latched = 1;
     led_last_state = state;
     q6_write2(AW2013_ADDR, 0x30u, 0x00u);                 /* all channels off */
     if (state == 0)
         return;
-    uint8_t ch = (state == 1) ? 0u : 1u;                  /* 0=Red, 1=Green */
+    uint8_t ch = state == 1 ? 0u : state == 2 ? 1u : 2u; /* R, G, B */
     q6_write2(AW2013_ADDR, (uint8_t)(0x31u + ch), 0x02u); /* LCFG: imax 10mA */
     q6_write2(AW2013_ADDR, (uint8_t)(0x34u + ch), 0xC0u); /* PWM: clearly visible */
     q6_write2(AW2013_ADDR, 0x30u, (uint8_t)(1u << ch));   /* LCTR: enable ch */
