@@ -316,7 +316,7 @@ $(OUT)/msmaudio.kext: $(OUT)/msmaudio.elf tools/mkkext.py
 # IOHIDFamily's, which has no symbol table (kext/msmio/sens.c says from where).
 IO_BASE := 0x80c42000
 IO_DIR  := kext/msmio
-IO_C    := kmod.c hubcore.c hub.c wtsenscore.c wtsens.c sens.c vibcore.c vib.c rtc.c mic.c jackcore.c jack.c flashcore.c flash.c cam.c ipccore.c modem.c modemcore.c wcnsscore.c show.c tempcore.c cpufast.c lvl.c snaptest.c
+IO_C    := kmod.c hubcore.c hub.c wtsenscore.c wtsens.c sens.c vibcore.c vib.c rtc.c mic.c jackcore.c jack.c flashcore.c flash.c cam.c ipccore.c modem.c modemcore.c gpscore.c wcnsscore.c show.c tempcore.c cpufast.c lvl.c snaptest.c
 IO_OBJS := $(addprefix $(OUT)/io/,$(IO_C:.c=.o))
 IO_EXTRA := AppleEmbeddedHIDEventService_gMetaClass=0x8050ab90 AppleEmbeddedHIDEventService_vtable=0x80508660 \
             AppleEmbeddedHIDEventService_ctor=0x80501fa5 IOHIDEvent_light=0x805003f5 IOHIDEvent_prox=0x8050047d
@@ -452,6 +452,11 @@ $(OUT)/host/test_modemcore: tests/host/test_modemcore.c kext/msmio/modemcore.c k
 	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 	    -fno-sanitize-recover=all -Ikext/msmio tests/host/test_modemcore.c kext/msmio/modemcore.c -o $@
 
+$(OUT)/host/test_gpscore: tests/host/test_gpscore.c kext/msmio/gpscore.c kext/msmio/gpscore.h
+	mkdir -p $(OUT)/host
+	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Ikext/msmio tests/host/test_gpscore.c kext/msmio/gpscore.c -o $@
+
 $(OUT)/host/test_wlancore: tests/host/test_wlancore.c kext/msmaudio/wlancore.c kext/msmaudio/wlancore.h
 	mkdir -p $(OUT)/host
 	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare -fsanitize=address,undefined \
@@ -503,7 +508,7 @@ MAC_TESTS := $(if $(PORTABLE),,$(OUT)/host/test_convert $(OUT)/host/test_h2isp)
 test: $(OUT)/host/test_host $(OUT)/host/test_mon $(OUT)/host/mon_render $(OUT)/host/test_fbcore $(OUT)/host/test_sdcore \
       $(OUT)/host/test_aes $(OUT)/host/test_tscore $(OUT)/host/test_tsprobe $(OUT)/host/test_rpmcore $(OUT)/host/test_hidcore \
       $(OUT)/host/test_wcnsscore $(OUT)/host/test_wlancore $(OUT)/host/test_a80211 $(OUT)/host/test_wpa $(OUT)/host/test_pixconv \
-      $(OUT)/host/test_btcore $(OUT)/host/test_hubcore $(OUT)/host/test_wtsenscore $(OUT)/host/test_vibcore $(OUT)/host/test_flashcore $(OUT)/host/test_jackcore $(OUT)/host/test_fmcore $(OUT)/host/test_tempcore $(OUT)/host/test_ipccore $(OUT)/host/test_modemcore \
+      $(OUT)/host/test_btcore $(OUT)/host/test_hubcore $(OUT)/host/test_wtsenscore $(OUT)/host/test_vibcore $(OUT)/host/test_flashcore $(OUT)/host/test_jackcore $(OUT)/host/test_fmcore $(OUT)/host/test_tempcore $(OUT)/host/test_ipccore $(OUT)/host/test_modemcore $(OUT)/host/test_gpscore \
       $(MAC_TESTS) $(OUT)/host/test_bc3
 	$(PYTHON) -I tests/make_fixtures.py $(OUT)/host
 	$(OUT)/host/test_host $(OUT)/host
@@ -531,6 +536,7 @@ test: $(OUT)/host/test_host $(OUT)/host/test_mon $(OUT)/host/mon_render $(OUT)/h
 	$(OUT)/host/test_tempcore
 	$(OUT)/host/test_ipccore
 	$(OUT)/host/test_modemcore
+	$(OUT)/host/test_gpscore
 	$(if $(PORTABLE),,$(OUT)/host/test_convert)
 	$(if $(PORTABLE),,$(OUT)/host/test_h2isp)
 	$(OUT)/host/test_bc3
