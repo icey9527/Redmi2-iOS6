@@ -23,6 +23,7 @@
 #include "kern.h"
 #include "soc.h"
 #include "msmaudio.h"
+#include "standbycore.h"
 
 int spmi_read(uint8_t sid, uint16_t addr, uint8_t *val);    /* kext/msmfb (shim/src/spmi.c) */
 int spmi_write(uint8_t sid, uint16_t addr, uint8_t val);
@@ -395,6 +396,19 @@ static void wt88047_bat_thread(void *provider, int wait_result)
     IOPMPowerSource_setBatteryInstalled(ps, 1);
     IOPMPowerSource_setExternalChargeCapable(ps, 1);
     int registered = 0;
+    /* Standby: this thread already wakes periodically, so it also
+     * watches the backlight (MPP4 bit 7, same signal wt88047.c's DVFS
+     * uses) and collapses the GPU after sustained darkness. Default
+     * on; gpu_standby=0 is the overnight A/B off switch. Wake is
+     * immediate on the first lit poll (<= 15 s after the panel lights
+     * in the worst case, typically the press that lit it is seen at
+     * the next poll; rendering is CPU soft-draw until then). */
+    int gpu_sb_arg = 0;
+    int gpu_sb_parsed = PE_parse_boot_argn("gpu_standby", &gpu_sb_arg, sizeof(gpu_sb_arg));
+    int gpu_sb_enabled = standby_boot_arg(1, gpu_sb_parsed, gpu_sb_arg);
+    unsigned dark_ms = 0;
+    int gpu_collapsed = 0;
+    IOLog("msmbat: gpu_standby=%d\n", gpu_sb_enabled);
     for (unsigned n = 0;; n++) {
         uint8_t f0 = 0, f1 = 0, f2 = 0, f3 = 0, bp = 0, cp = 0, chg10 = 0, u09 = 0, u10 = 0, u10b = 0;
         spmi_read(0u, 0x40c0u, &f0);
@@ -438,7 +452,26 @@ static void wt88047_bat_thread(void *provider, int wait_result)
         } else if (changed || n < 4u) {
             IOLog("msmbat: %u%% %umV usb=%d full=%d c10=%02x u09=%02x u10=%02x\n", pct, mv, usb, full, chg10, u09, u10);
         }
-        IOSleep(2000);
+        uint8_t mpp4 = 0x80u;
+        spmi_read(0u, 0xA346u, &mpp4);
+        int display_on = (mpp4 & 0x80u) != 0;
+        unsigned poll_ms = standby_bat_poll_ms(display_on);
+        if (display_on) {
+            dark_ms = 0;
+            if (gpu_collapsed) {
+                gpu_standby_set(1);
+                gpu_collapsed = 0;
+            }
+        } else {
+            dark_ms += poll_ms;
+            if (!gpu_collapsed &&
+                standby_gpu_should_off(gpu_sb_enabled, dark_ms, gpu_retired(gpu_last_submitted()))) {
+                if (gpu_standby_set(0) == 0)
+                    gpu_collapsed = 1;
+                /* busy/refused: retry next poll, dark_ms keeps counting */
+            }
+        }
+        IOSleep(poll_ms);
     }
 }
 

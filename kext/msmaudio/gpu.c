@@ -135,6 +135,8 @@ static struct {
     uint32_t hw_version, me_init_us;
     int stage;                      /* gpu_hw_start's progress, for the report */
     int up;
+    int standby;                    /* GDSC collapsed for screen-off (gpu_hw_standby) */
+    unsigned standby_drops;         /* submits refused while collapsed */
     unsigned resets;                /* gpu_hw_recover's */
 } h;
 
@@ -352,7 +354,7 @@ uint32_t gpu_hw_freq(void)
 #define RBBM_PERFCTR_PWR_1_HI 0x00ed
 uint64_t gpu_hw_busy_cycles(void)
 {
-    if (!h.up)
+    if (!h.up || h.standby)
         return 0;
     uint32_t hi, lo;
     do {
@@ -508,7 +510,7 @@ static int cp_start(void)
  */
 int gpu_hw_recover(void)
 {
-    if (!h.up)
+    if (!h.up || h.standby)
         return -1;
     h.gpu[CP_ME_CNTL] = CP_ME_HALT;
     h.gpu[RBBM_SW_RESET_CMD] = 1;
@@ -532,10 +534,80 @@ int gpu_hw_up(void)
     return h.up;
 }
 
+int gpu_hw_standby_state(void)
+{
+    return h.standby;
+}
+
+/*
+ * Screen-off power collapse / wake. The caller holds gpusvc's lock
+ * (gpu_standby_set), so no submit can race the transition.
+ *
+ * Off: refuse unless every submitted fence has retired; halt the CP,
+ * gate the branches, set OXILI_GDSC SW_COLLAPSE and wait for PWR_ON
+ * to clear. The MX/CX SUPER_TURBO corner votes from clock_up are left
+ * in place (RPM votes are this kext's only handle on them and other
+ * clients may share the rails); collapsing the GDSC is the saving
+ * that is unambiguously ours.
+ *
+ * On: the full bring-up again -- power_up, clock_up, cp_start
+ * (registers, microcode, empty ring, CP_ME_INIT) -- because GDSC
+ * collapse loses all CP state. The fence word is rewritten to the
+ * last seqno so waiters see a consistent retired count. A failed
+ * wake leaves the GPU down (h.up = 0) and logs it; rendering falls
+ * back to the CPU path rather than hanging on a dead CP.
+ *
+ * Not yet verified on the phone: first device test is lock 2 min,
+ * unlock, confirm "standby wake ok" and that rendering still works.
+ */
+int gpu_hw_standby(int on)
+{
+    if (!h.up)
+        return -1;
+    if (!on) {
+        if (h.standby)
+            return 0;
+        if (gpu_hw_retired() != h.seqno)
+            return -2;   /* busy: caller retries on a later poll */
+        h.gpu[CP_ME_CNTL] = CP_ME_HALT;
+        for (unsigned i = 0; i < NBR; i++)
+            R(branches[i]) &= ~BR_ON;
+        R(GDSCR) |= GDSC_COLLAPSE;
+        int i;
+        for (i = 0; i < 500 && (R(GDSCR) & GDSC_PWR_ON); i++)
+            IODelay(1);
+        h.standby = 1;
+        IOLog("msmgpu: standby collapse (gdsc=%08x pwr_on=%d after %dus, seqno=%u)\n",
+              R(GDSCR), (R(GDSCR) & GDSC_PWR_ON) != 0, i, h.seqno);
+        return (R(GDSCR) & GDSC_PWR_ON) ? -3 : 0;
+    }
+    if (!h.standby)
+        return 0;
+    int rc = power_up();
+    if (!rc) {
+        clock_up();
+        rc = cp_start();
+    }
+    if (rc) {
+        h.up = 0;
+        h.standby = 0;
+        IOLog("msmgpu: standby wake FAILED rc=%d; GPU left down\n", rc);
+        return rc;
+    }
+    h.fence[0] = h.seqno;
+    flush_dcache((uint32_t)(uintptr_t)h.fence, 32, 0);
+    h.standby = 0;
+    IOLog("msmgpu: standby wake ok (freq=%u MHz, dropped submits=%u)\n",
+          gpu_hz / 1000000u, h.standby_drops);
+    return 0;
+}
+
 uint32_t gpu_hw_retired(void)
 {
     if (!h.up)
         return 0;
+    if (h.standby)
+        return h.seqno;   /* collapse required idle: all submitted retired */
     /* Clean + invalidate: the CPU never writes this line, so the clean is a
      * no-op and the invalidate drops a stale copy (as G0c). */
     flush_dcache((uint32_t)(uintptr_t)h.fence, 32, 0);
@@ -566,6 +638,14 @@ uint32_t gpu_hw_submit(const uint32_t *iova, const uint32_t *ndw, unsigned n)
 {
     if (!h.up)
         return 0;
+    if (h.standby) {
+        /* Screen is dark and vsync is gated, so submits should not
+         * arrive; refuse rather than touch a collapsed GDSC. The
+         * frame is lost, the next wake re-inits the CP. */
+        if (!h.standby_drops++)
+            IOLog("msmgpu: submit while in standby collapse; dropped\n");
+        return 0;
+    }
     uint32_t need = n * 4u + SUBMIT_TAIL_DW;
     if (need >= RING_DW - 1u)
         return 0;
@@ -609,7 +689,7 @@ uint32_t gpu_hw_submit(const uint32_t *iova, const uint32_t *ndw, unsigned n)
 /* State for a hang report: what the CP was doing. */
 void gpu_hw_dump(const char *why)
 {
-    if (!h.up)
+    if (!h.up || h.standby)
         return;
     IOLog("msmgpu: %s: retired %u submitted %u rptr %u wptr %u scratch2 %u; rbbm %08x cp_stat %08x me %08x "
           "ib1 %08x/%u ib2 %08x/%u hw_fault %08x protect %08x int0 %08x ahb_err %08x\n",
@@ -874,7 +954,7 @@ static void recorder(void *arg, int wr)
             spmi_read(1, 0x4241, &mx);
             spmi_read(1, 0x1741, &apc);
             snprintf(out, sizeof out, "[hb %u ms gpu %u/%u st %08x port %x cx %02x mx %02x cpu %02x]\n",
-                     (uint32_t)(ns / 1000000u), h.seqno, gpu_hw_retired(), h.up ? h.gpu[RBBM_STATUS] : 0,
+                     (uint32_t)(ns / 1000000u), h.seqno, gpu_hw_retired(), (h.up && !h.standby) ? h.gpu[RBBM_STATUS] : 0,
                      R(BIMC_GPU_RCGR + 4), cx, mx, apc);
             gpu_ramlog(out);
             /* iOS's free pages, the card's requests (asked/done), KB read and written,

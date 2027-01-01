@@ -413,6 +413,10 @@ $(OUT)/host/test_vibcore: tests/host/test_vibcore.c kext/msmio/vibcore.c kext/ms
 	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
 	    -Ikext/msmio tests/host/test_vibcore.c kext/msmio/vibcore.c -o $@
 
+$(OUT)/host/test_standbycore: tests/host/test_standbycore.c shim/include/standbycore.h
+	mkdir -p $(OUT)/host
+	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    -I$(INC) tests/host/test_standbycore.c -o $@
 $(OUT)/host/test_tempcore: tests/host/test_tempcore.c kext/msmio/tempcore.c kext/msmio/tempcore.h
 	mkdir -p $(OUT)/host
 	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -474,7 +478,7 @@ MAC_TESTS := $(if $(PORTABLE),,$(OUT)/host/test_convert $(OUT)/host/test_h2isp)
 test: $(OUT)/host/test_host $(OUT)/host/test_mon $(OUT)/host/mon_render $(OUT)/host/test_fbcore $(OUT)/host/test_sdcore \
       $(OUT)/host/test_aes $(OUT)/host/test_tscore $(OUT)/host/test_tsprobe $(OUT)/host/test_rpmcore $(OUT)/host/test_hidcore \
       $(OUT)/host/test_wcnsscore $(OUT)/host/test_wlancore $(OUT)/host/test_a80211 $(OUT)/host/test_wpa $(OUT)/host/test_pixconv \
-      $(OUT)/host/test_btcore $(OUT)/host/test_hubcore $(OUT)/host/test_vibcore $(OUT)/host/test_tempcore $(OUT)/host/test_ipccore \
+      $(OUT)/host/test_btcore $(OUT)/host/test_hubcore $(OUT)/host/test_vibcore $(OUT)/host/test_tempcore $(OUT)/host/test_ipccore $(OUT)/host/test_standbycore \
       $(MAC_TESTS) $(OUT)/host/test_bc3
 	$(PYTHON) -I tests/make_fixtures.py $(OUT)/host
 	$(OUT)/host/test_host $(OUT)/host
@@ -497,6 +501,7 @@ test: $(OUT)/host/test_host $(OUT)/host/test_mon $(OUT)/host/mon_render $(OUT)/h
 	$(OUT)/host/test_vibcore
 	$(OUT)/host/test_tempcore
 	$(OUT)/host/test_ipccore
+	$(OUT)/host/test_standbycore
 	$(if $(PORTABLE),,$(OUT)/host/test_convert)
 	$(if $(PORTABLE),,$(OUT)/host/test_h2isp)
 	$(OUT)/host/test_bc3
