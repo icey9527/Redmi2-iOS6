@@ -16,6 +16,7 @@
 #include "wcnsscore.h"
 #include "ipccore.h"
 #include "modem.h"
+#include "gpscore.h"
 
 #define LOG(fmt, ...) IOLog("msmmdm: " fmt "\n", ##__VA_ARGS__)
 
@@ -115,6 +116,7 @@ enum { NAS_SIGNAL = 0x20, NAS_SERVING = 0x24, UIM_STATUS = 0x2f, DMS_MODE = 0x2d
 
 static int gps_state;                   /* 0 off, 1 searching, 2 found, 3 ended */
 static unsigned gps_seen = ~0u;
+static unsigned gps_fixes;
 
 static void answer(void *c, uint32_t service, unsigned kind, unsigned msg, unsigned txn, const uint8_t *p, uint32_t len)
 {
@@ -147,13 +149,21 @@ static void answer(void *c, uint32_t service, unsigned kind, unsigned msg, unsig
             LOG("signal %d dBm, radio %u (4 GSM, 5 UMTS, 8 LTE)", (int8_t)v[0], v[1]);
         last[3] = now;
     } else if (service == QMI_LOC && kind == QMI_INDICATION && msg == LOC_SATELLITES) {
-        if ((v = qmi_tlv(p, len, 0x10, &n)) && n && v[0] != gps_seen)
-            LOG("GPS: %u satellites", gps_seen = v[0]);
+        uint8_t sats;
+        if (gps_qmi_loc_sats(p, len, &sats) && sats != gps_seen)
+            LOG("GPS: %u satellites", gps_seen = sats);
     } else if (service == QMI_LOC && kind == QMI_INDICATION && msg == LOC_POSITION) {
-        v = qmi_tlv(p, len, 1, &n);     /* 0 success, 1 in progress */
-        if (v && n == 4 && !v[0] && qmi_tlv(p, len, 0x10, &n) && n == 8 && gps_state == 1) {
-            LOG("GPS: position found");
-            gps_state = 2;
+        /* Decode through gpscore (docs/GPS-PLAN.md); log counts and an
+         * accuracy bucket only, never the position itself. */
+        struct gps_fix fix;
+        if (gps_qmi_loc_position(p, len, &fix)) {
+            gps_fixes++;
+            if (gps_state == 1) {
+                LOG("GPS: position found (fix %u, hacc %s)", gps_fixes,
+                    !(fix.valid & GPS_V_HACC) ? "unknown" :
+                    fix.hacc_cm <= 1000 ? "<=10m" : fix.hacc_cm <= 5000 ? "<=50m" : ">50m");
+                gps_state = 2;
+            }
         }
     }
 }
