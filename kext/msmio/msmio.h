@@ -74,4 +74,12 @@ void snaptest_start(void);
 void vib_meta_init(void);
 void vib_meta_fini(void);
 
+/* ---- usb.c: ChipIdea USB device mode (enumeration + mux bulk) ---- */
+void usb_start(void);               /* boot-arg msmusb=0 disables */
+/* The usbmux bridge's rings: bytes from bulk OUT, bytes to bulk IN.
+ * No user client reaches these yet (docs/USB-PLAN.md). */
+int usb_mux_read(uint8_t *dst, unsigned cap);
+int usb_mux_write(const uint8_t *src, unsigned len);
+int usb_mux_connected(void);        /* gadget up and configured */
+
 #endif

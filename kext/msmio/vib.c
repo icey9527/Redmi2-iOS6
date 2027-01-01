@@ -173,6 +173,7 @@ static int vib_start(void *self, void *provider)
     flash_start();
     jack_start();               /* WT88047: MBHC detection + GPIO8/117 routing */
 #endif
+    usb_start();                        /* both builds: enumeration thread */
     IORegistryEntry_setName(self, "vibrator", 0);
     IOService_registerService(self, 0);
     IOLog("msmvib: vibrator ready\n");
