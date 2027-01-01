@@ -82,7 +82,7 @@ static int sens_start(struct sens *s, void *provider)
     IOLog("msmsens: sensor %d ready\n", s->kind);
     static volatile uint32_t started;
     if (__atomic_fetch_add(&started, 1, __ATOMIC_ACQ_REL) == 0)
-        hub_start();
+        wtsens_start();     /* WT88047 discrete sensors; falls back to the hub */
     return 1;
 }
 
@@ -97,6 +97,7 @@ static IOReturn sens_set_properties(struct sens *s, void *props)
             IOLog("msmsens: sensor %d, report interval %u us\n", s->kind, us);
         s->interval = us;
         hub_set_interval(s->kind, us);
+        wtsens_set_interval(s->kind, us);
     }
     return ((IOReturn(*)(void *, void *))VT_SLOTS(AppleEmbeddedHIDEventService_vtable)[VT_SETPROPERTIES])(s, props);
 }

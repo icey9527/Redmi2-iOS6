@@ -39,6 +39,10 @@ static struct window windows[] = {
     { TLMM_BASE + 0x1000u * WT88047_TS_RESET_GPIO, 0x2000u, 1, "TLMM ts", 0 },
     { TLMM_BASE + 0x1000u * WT88047_GPIO_VOL_UP, 0x1000u, 1, "TLMM vol+", 0 },
     { BLSP1_QUP5_BASE, 0x1000u, 1, "BLSP1 QUP5", 0 },
+    /* discrete sensors (kext/msmio/wtsens.c): BLSP1 QUP2, GPIO 6/7 */
+    { GCC_BLSP1_QUP2_I2C_CMD_RCGR, 0x1000u, 1, "GCC QUP2", 0 },
+    { TLMM_BASE + 0x1000u * WT88047_SENS_SDA_GPIO, 0x2000u, 1, "TLMM sens i2c", 0 },
+    { BLSP1_QUP2_BASE, 0x1000u, 1, "BLSP1 QUP2", 0 },
     /* RPM requests (rpm.c) */
     { SMEM_BASE, SMEM_SIZE, 1, "SMEM", 0 },
     { RPM_MSG_RAM_BASE, RPM_MSG_RAM_SIZE, 1, "RPM msg RAM", 0 },
