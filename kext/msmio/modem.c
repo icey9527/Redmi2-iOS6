@@ -7,8 +7,12 @@
  * cell, position): those are not logged.
  *
  * The modem's settings are read from copies on the card, /private/var/
- * surnia-modem/{modemst1,modemst2,fsc,fsg} (tools/android/modemst.py), and
- * written back there. The originals in the phone's own memory are not touched.
+ * surnia-modem/{modemst1,modemst2,fsc,fsg} (tools/android/modemst.py).
+ * First runs are read-only even against the copies: writes go to a RAM
+ * shadow (modemcore.c), read back within the boot, gone at reboot, and
+ * the counters are logged. Flip FS_SHADOW to 0 only after registration
+ * works and a snapshot of the copies exists. The originals in the
+ * phone's own memory are never touched either way.
  */
 #include "kern.h"
 #include "msmio.h"
@@ -16,6 +20,7 @@
 #include "wcnsscore.h"
 #include "ipccore.h"
 #include "modem.h"
+#include "modemcore.h"
 
 #define LOG(fmt, ...) IOLog("msmmdm: " fmt "\n", ##__VA_ARGS__)
 
@@ -31,8 +36,8 @@ extern volatile uint32_t rootvnode;
 
 #define APCS_IPC   0x0b011008u
 #define IPC_SMD    (1u << 12)           /* dt13: qcom,smd-modem, qcom,smd-irq-bitmask */
-#define SHM        0x86700000u          /* rmtfs_sharedmem */
-#define SHM_SIZE   0x000e0000u
+#define SHM        MSS_SHM_BASE         /* rmtfs_sharedmem (modemcore.h) */
+#define SHM_SIZE   MSS_SHM_SIZE
 
 static uint32_t bus_rd(uint32_t a) { return msm_readl(a); }
 static void bus_wr(uint32_t a, uint32_t v)
@@ -56,6 +61,8 @@ static volatile uint32_t *shm;
 
 static struct vnode *files[FS_FILES];
 static uint32_t bounce[4096];
+#define FS_SHADOW 1                     /* see the header comment */
+static struct fs_shadow shadow;
 
 static int fs_open(void *c, unsigned f)
 {
@@ -77,6 +84,31 @@ static int fs_io(void *c, unsigned f, int write, uint32_t sector, uint32_t phys,
     volatile uint32_t *m = shm + (phys - SHM) / 4u;
     if (!files[f] || (phys & 3u))
         return -1;
+    if (FS_SHADOW) {                    /* sector at a time through the shadow */
+        for (uint32_t i = 0; i < n; i++, m += FS_SECTOR / 4u) {
+            if (write) {
+                for (unsigned w = 0; w < FS_SECTOR / 4u; w++)
+                    bounce[w] = m[w];
+                fs_shadow_write(&shadow, f, sector + i, (const uint8_t *)bounce);
+            } else if (fs_shadow_read(&shadow, f, sector + i, (uint8_t *)bounce)) {
+                for (unsigned w = 0; w < FS_SECTOR / 4u; w++)
+                    m[w] = bounce[w];
+            } else {
+                int left = 0;
+                int rc = vn_rdwr(0, files[f], bounce, FS_SECTOR,
+                                 (int64_t)(sector + i) * FS_SECTOR, 2, 1,
+                                 vfs_context_ucred(ctx), &left, vfs_context_proc(ctx));
+                if (rc || left) {
+                    LOG("%s: read sector %u: %d, %d bytes left", fs_name[f], sector + i, rc, left);
+                    return -1;
+                }
+                for (unsigned w = 0; w < FS_SECTOR / 4u; w++)
+                    m[w] = bounce[w];
+            }
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        return 0;
+    }
     while (n) {
         uint32_t k = n < sizeof bounce / FS_SECTOR ? n : sizeof bounce / FS_SECTOR, words = k * FS_SECTOR / 4u;
         int left = 0;
@@ -207,7 +239,15 @@ static void talk(void)
             for (unsigned i = 0; i < known && at < sizeof l - 12u; i++)
                 at += (uint32_t)snprintf(l + at, sizeof l - at, " %u", ip.server[i].service);
             LOG("%u services:%s", known, l);
-            LOG("settings: %u sectors read, %u written, %u errors; %u bad messages", ip.fs_reads, ip.fs_writes, ip.fs_errors, ip.bad);
+            uint32_t mask = MODEM_SVC_RMTFS;    /* ours, announced on hello */
+            for (unsigned i = 0; i < known; i++)
+                mask |= modem_svc_bit(ip.server[i].service);
+            LOG("stage services mask=%02x missing=%02x (1 dms 2 nas 4 uim 8 rmtfs 16 loc)",
+                mask, MODEM_SVC_ALL & ~mask);
+            LOG("settings: %u sectors read, %u written, %u errors; %u bad messages; "
+                "shadow %u writes %u hits %u evictions",
+                ip.fs_reads, ip.fs_writes, ip.fs_errors, ip.bad,
+                shadow.writes, shadow.hits, shadow.evictions);
             told = known;
         }
         if (!known || now - changed < 5u || now - asked < 3u)
@@ -235,8 +275,10 @@ static void talk(void)
 static void modem_thread(void *arg, int wait_result)
 {
     volatile uint32_t *page = (volatile uint32_t *)ml_io_map(MODEM_STARTED & ~4095u, 0x1000u);
-    if (!page || page[(MODEM_STARTED & 4095u) / 4u] != MODEM_STARTED_MAGIC)
+    if (!page || page[(MODEM_STARTED & 4095u) / 4u] != MODEM_STARTED_MAGIC) {
+        LOG("stage shim-did-not-start (no MDM1 magic); see the shim's modem: line");
         return;                         /* not in this image */
+    }
     while (!rootvnode)
         IOSleep(500);
     IOSleep(15000);                     /* the root is writable, the early rush over */
@@ -250,7 +292,8 @@ static void modem_thread(void *arg, int wait_result)
         LOG("the modem was started, but its message channel is not there (%d)", rc);
         return;
     }
-    LOG("the modem is up; message channel open");
+    fs_shadow_init(&shadow);
+    LOG("stage channel-open: the modem is up, rmtfs shadow %s", FS_SHADOW ? "on (copies read-only)" : "off");
     ip.send = ipc_send;
     ip.fs_io = fs_io;
     ip.fs_open = fs_open;

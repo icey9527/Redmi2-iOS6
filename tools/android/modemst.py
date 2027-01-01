@@ -4,6 +4,7 @@ through root on Android, into fw/modem/settings. They are only read, never writt
 phone's own number (IMEI) and radio calibration: the folder is private, not in the repository, and
 nothing from inside the files is printed. tools/sd_update.sh puts them on the card, where the port's
 modem driver uses the copies (docs/MODEM-PLAN.md)."""
+import hashlib
 import os
 import subprocess
 import sys
@@ -41,7 +42,7 @@ def main():
     for n in NAMES:
         r = root(f"p=$(ls -d /dev/block/bootdevice/by-name/{n} /dev/block/platform/*/by-name/{n} "
                  f"/dev/block/platform/*/*/by-name/{n} 2>/dev/null | head -n 1)\n"
-                 f"[ -n \"$p\" ] && dd if=$p of={TMP}/{n}.bin bs=4096 && chmod 644 {TMP}/{n}.bin && echo COPIED")
+                 f"[ -n \"$p\" ] && dd if=$p of={TMP}/{n}.bin bs=4096 && chmod 600 {TMP}/{n}.bin && echo COPIED")
         path = os.path.join(OUT, n)
         if "COPIED" in r:
             adb("pull", f"{TMP}/{n}.bin", path)
@@ -49,7 +50,20 @@ def main():
         size = os.path.getsize(path) if os.path.exists(path) else 0
         if size:
             os.chmod(path, 0o600)
-        print(f"{n}: {size} bytes" if size else f"{n}: NOT copied")
+            # Verify the copy before anyone boots the modem on it: whole
+            # 512-byte sectors (rmtfs works in sectors) and a hash prefix
+            # to compare against a second, offline backup. Contents and
+            # full hashes stay private; only size + prefix are printed.
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            whole = size % 512 == 0
+            print(f"{n}: {size} bytes, sha256 {h.hexdigest()[:12]}..."
+                  + ("" if whole else ", NOT a whole number of sectors"))
+            bad += not whole
+        else:
+            print(f"{n}: NOT copied")
         bad += not size
     return bad != 0
 
