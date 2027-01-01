@@ -16,6 +16,8 @@ enum {
     CAM_EXPOSE,         /* rear: exposure in lines, gain in 1/32 (32 to 512), lines a frame */
     CAM_FOCUS,          /* rear: 0 (far) to 1023 */
     CAM_INFO,           /* out: chip ID rear, front; focus motor found */
+    CAM_FLASH,          /* in: mode (0 off, 1 torch, 2 pulse), pulse ms (capped 250); out: mode.
+                         * No camera need be running: the flashlight path uses it alone. */
     CAM_PATTERN,        /* rear, for tests: 0 the picture, 2 the sensor's own colour bars */
     CAM_NSEL
 };

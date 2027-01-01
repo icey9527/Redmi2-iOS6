@@ -170,6 +170,7 @@ static int vib_start(void *self, void *provider)
     modem_go();
 #else
     (void)wlan_id;
+    flash_start();
 #endif
     IORegistryEntry_setName(self, "vibrator", 0);
     IOService_registerService(self, 0);

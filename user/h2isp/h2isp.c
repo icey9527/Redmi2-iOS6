@@ -517,6 +517,35 @@ static double value(CFTypeRef v, double other)
     return d;
 }
 
+/* Torch/flash: Celestial's exact property name is not in cf.h, so match by
+ * name and log what arrived (the device log then pins the real key down).
+ * A truthy Torch value lights the torch, a truthy Flash value fires one
+ * capped pulse, falsy turns the LED off. Rear camera only. Returns 1 if
+ * the key was a flash/torch key. */
+static int flash_property(struct stream *s, CFStringRef key, CFTypeRef v)
+{
+    char b[100] = "?";
+    if (!CFStringGetCString(key, b, sizeof b, kCFStringEncodingUTF8))
+        return 0;
+    int torch = strstr(b, "Torch") != NULL, flash = strstr(b, "Flash") != NULL;
+    if (!torch && !flash)
+        return 0;
+    double d = value(v, 0);
+    int on = d != 0 || v == kCFBooleanTrue;
+    LOG("camera %d: %s = %g -> %s", s->cam, b, d, on ? (torch ? "torch" : "flash pulse") : "off");
+    if (s->cam != CAM_REAR)
+        return 1;
+    mach_port_t c = cam_open();
+    if (c) {
+        uint64_t in[2] = { on ? (torch ? 1u : 2u) : 0u, 200u };
+        uint32_t n = 1;
+        LOG("camera %d: CAM_FLASH %llu -> %#x", s->cam, in[0],
+            IOConnectCallScalarMethod(c, CAM_FLASH, in, 2, NULL, &n));
+        IOServiceClose(c);
+    }
+    return 1;
+}
+
 static OSStatus stream_set(CMBaseObjectRef obj, CFStringRef key, CFTypeRef v)
 {
     struct stream *s = CMBaseObjectGetDerivedStorage(obj);
@@ -538,7 +567,7 @@ static OSStatus stream_set(CMBaseObjectRef obj, CFStringRef key, CFTypeRef v)
     } else if (IS(kFigCaptureStreamProperty_AdditionalPTSOffset)) {
         s->pts_offset = 0;
     }
-    else
+    else if (!flash_property(s, key, v))
         unknown("set", key);
     return 0;                   /* the rest asks for things this camera does by itself or not at all */
 }

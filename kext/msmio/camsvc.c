@@ -365,8 +365,10 @@ static IOReturn uc_method(struct camuc *u, uint32_t sel, struct camargs *a, void
         o[3] = cs.step;
         break;
     case CAM_STOP:
-        if (cs.owner == u)
+        if (cs.owner == u) {
             cam_stop();
+            flash_set(0, 0);            /* never leave the LED lit past the camera */
+        }
         break;
     case CAM_EXPOSE:
         rc = cs.owner != u || cs.cam != CAM_REAR || in[1] < 32 || in[1] > 512 || in[2] > 0xffff || in[0] + 13 > in[2] || !in[0]
@@ -376,6 +378,11 @@ static IOReturn uc_method(struct camuc *u, uint32_t sel, struct camargs *a, void
     case CAM_FOCUS:
         rc = cs.owner != u || cs.cam != CAM_REAR || !cs.motor || in[0] > 1023 ? kIOReturnUnsupported
                  : motor_to((uint32_t)in[0]) ? kIOReturnIOError : kIOReturnSuccess;
+        break;
+    case CAM_FLASH:
+        rc = in[0] > 2 ? kIOReturnBadArgument : flash_set((int)in[0], (uint32_t)in[1]) < 0
+                 ? kIOReturnUnsupported : kIOReturnSuccess;
+        o[0] = in[0];
         break;
     case CAM_PATTERN:
         rc = cs.owner != u || cs.cam != CAM_REAR || in[0] > 4 ? kIOReturnBadArgument
