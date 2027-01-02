@@ -66,8 +66,10 @@ static void watchdog(void *arg, int wait_result)
         lck_mtx_lock(lock);
         if (flash_tick(&state, now_ms())) {
             apply_locked();
-            LOG("pulse expired, mode %d (en=%u flash=%u)", (int)state.mode,
-                (unsigned)(gpio_en[1] & 1u), (unsigned)(gpio_flash[1] & 1u));
+            IODelay(10);
+            LOG("pulse expired, mode %d (en=%08x/%08x fl=%08x/%08x)", (int)state.mode,
+                (unsigned)gpio_en[0], (unsigned)gpio_en[1],
+                (unsigned)gpio_flash[0], (unsigned)gpio_flash[1]);
         }
         lck_mtx_unlock(lock);
     }

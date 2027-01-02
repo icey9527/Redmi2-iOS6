@@ -6,7 +6,8 @@ int wt_mpu_kind(uint8_t whoami)
     switch (whoami) {
     case 0x68: return WT_MPU_6050;
     case 0x70: return WT_MPU_6500;
-    case 0x19: return WT_MPU_6880;
+    case 0x19:
+    case 0x78: return WT_MPU_6880;   /* WT88047 real silicon WHO_AM_I = 0x78 */
     case 0x71: return WT_MPU_9250;
     default:   return WT_MPU_NONE;
     }
