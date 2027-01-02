@@ -202,6 +202,18 @@ static void emmc_log_flush(struct sdblk *b)
     uint64_t hist_lba = (uint64_t)sd_emmc_wmin + EMMC_LOG_REL + EMMC_LOG_SECS +
                         (uint64_t)((emmc_log_seq - 1u) & 31u) * 16u;
     sdhc_write(&b->s.h, hist_lba, 16u, out);
+    /* Preserve two permanent boot snapshots (at ~15s and ~45s) right after the
+     * 32-slot rolling ring so boot diagnostics survive long runs. */
+    static uint8_t boot_saved;
+    uint64_t boot_base = (uint64_t)sd_emmc_wmin + EMMC_LOG_REL + EMMC_LOG_SECS + 512u;
+    if (!(boot_saved & 1u) && up_ms >= 15000u) {
+        boot_saved |= 1u;
+        sdhc_write(&b->s.h, boot_base, 16u, out);
+    }
+    if (!(boot_saved & 2u) && up_ms >= 45000u) {
+        boot_saved |= 2u;
+        sdhc_write(&b->s.h, boot_base + 16u, 16u, out);
+    }
 }
 
 static IOReturn run(struct sdblk *b, struct sd_req *r, int write)

@@ -201,6 +201,17 @@ static void wtsens_thread(void *arg, int wait_result)
         hub_start();
         return;
     }
+    if (!mpu_kind) {
+        for (uint8_t addr = 0x08u; addr <= 0x77u; addr++) {
+            uint8_t r0 = 0, r0f = 0, r75 = 0;
+            int a0 = !rd(addr, 0x00u, &r0, 1);
+            int a0f = !rd(addr, 0x0fu, &r0f, 1);
+            int a75 = !rd(addr, 0x75u, &r75, 1);
+            if (a0 || a0f || a75)
+                LOG("scan @%02x: 00=%02x(%d) 0f=%02x(%d) 75=%02x(%d)",
+                    addr, r0, a0, r0f, a0f, r75, a75);
+        }
+    }
     sens_note(SENS_ACCEL, "msm-whoami", who);
     if (mpu_kind && mpu_init())
         LOG("%s init writes failed", wt_mpu_name(mpu_kind));

@@ -101,8 +101,18 @@ static void frame_loop(void *arg, int wait_result)
             cs.seq++;
             if (cs.seq == 1 || cs.seq == 30) {
                 const uint8_t *px = cs.va + full * cs.step;
-                IOLog("msmcam: frame %u done=%u px=%02x%02x%02x%02x %02x%02x%02x%02x\n",
-                      cs.seq, done, px[0], px[1], px[2], px[3], px[4], px[5], px[6], px[7]);
+                uint32_t total = cs.line * cs.rows, mn = 255, mx = 0, sum = 0, gt70 = 0;
+                uint32_t stride = total > 64u ? total / 64u : 1u;
+                for (uint32_t k = 0; k < 64u && k * stride < total; k++) {
+                    uint8_t v = px[k * stride];
+                    if (v < mn) mn = v;
+                    if (v > mx) mx = v;
+                    if (v > 70u) gt70++;
+                    sum += v;
+                }
+                IOLog("msmcam: frame %u done=%u px=%02x%02x%02x%02x %02x%02x%02x%02x min=%u max=%u avg=%u gt70=%u\n",
+                      cs.seq, done, px[0], px[1], px[2], px[3], px[4], px[5], px[6], px[7],
+                      mn, mx, sum / 64u, gt70);
             }
         }
         first = 0;
@@ -281,6 +291,23 @@ static IOReturn cam_go(void *owner, int cam, int mode)
     thread_deallocate(th);
     wr(ISPIF(0x248), 0xfffffdffu);      /* raw 0, channel 0: on at the next frame */
     IOLog("msmcam: started cam=%d mode=%d id=%04x buffers=%08x %ux%u\n", cam, mode, id, cs.phys, cs.line, cs.rows);
+#ifdef WT88047
+    if (cam == CAM_REAR) {
+        uint16_t r0100 = 0, r3018 = 0, r3500 = 0, r3501 = 0, r3502 = 0, r3508 = 0, r3509 = 0, r380e = 0, r380f = 0;
+        sensor_read(REAR_ADDR, 0x0100, &r0100);
+        sensor_read(REAR_ADDR, 0x3018, &r3018);
+        sensor_read(REAR_ADDR, 0x3500, &r3500);
+        sensor_read(REAR_ADDR, 0x3501, &r3501);
+        sensor_read(REAR_ADDR, 0x3502, &r3502);
+        sensor_read(REAR_ADDR, 0x3508, &r3508);
+        sensor_read(REAR_ADDR, 0x3509, &r3509);
+        sensor_read(REAR_ADDR, 0x380e, &r380e);
+        sensor_read(REAR_ADDR, 0x380f, &r380f);
+        IOLog("msmcam: ov8865 on=%02x mipi=%02x exp=%02x%02x%02x gain=%02x%02x vts=%02x%02x\n",
+              r0100 >> 8, r3018 >> 8, r3500 >> 8, r3501 >> 8, r3502 >> 8,
+              r3508 >> 8, r3509 >> 8, r380e >> 8, r380f >> 8);
+    }
+#endif
     return kIOReturnSuccess;
 }
 
