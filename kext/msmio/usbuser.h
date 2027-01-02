@@ -1,8 +1,9 @@
 #ifndef USBUSER_H
 #define USBUSER_H
 
-#define USB_MUX_CLASS  "MSMUSB"
-#define USB_MUX_MAX_IO 4096u  /* <= 4096 stays in IOUserClient inband struct buffers */
+#define USB_MUX_CLASS     "MSMUSB"
+#define USB_MUX_MAX_IO    4096u  /* <= 4096 stays in IOUserClient inband struct buffers */
+#define USB_MUX_MAX_CONNS 24u
 
 enum {
     USB_MUX_STATUS    = 0, /* out[0]: 1 if usb_mux_connected(), else 0 */

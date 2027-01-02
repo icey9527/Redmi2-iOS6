@@ -40,7 +40,7 @@ extern kern_return_t IOConnectCallMethod(io_connect_t conn, uint32_t selector,
                                          uint64_t *out, uint32_t *nout,
                                          void *struct_out, size_t *struct_out_size);
 
-#define MAX_CONNS 8
+#define MAX_CONNS ((int)USB_MUX_MAX_CONNS)
 #define TCP_WIN   32768u
 #define TX_CHUNK  3840u /* 3840 + 36 <= USB_MUX_MAX_IO (4096) */
 
@@ -436,6 +436,8 @@ int main(void)
                 mlog("surnia_muxd: conn %u ktcp connected st=%d\n", (unsigned)c->dport, st);
                 c->connecting = 0;
                 send_tcp(c, USBMUX_SYN | USBMUX_ACK, NULL, 0);
+                if (c->fin_rx && c->to_sock_len == 0)
+                    ktcp_fin_slot(c->slot);
                 did_work = 1;
             }
 

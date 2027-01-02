@@ -51,7 +51,7 @@
 
 #define NEP 6                   /* EP0..EP5, both directions */
 #define MUX_BUF 8192u
-#define RING_SIZE 8192u
+#define RING_SIZE 32768u
 #define DMA_SIZE (128u * 1024u)
 
 struct ep_state {
@@ -942,7 +942,7 @@ int sock_shutdown(void *so, int how);
 int sock_isconnected(void *so);
 void sock_close(void *so);
 
-#define KTCP_MAX     8u
+#define KTCP_MAX     USB_MUX_MAX_CONNS
 #define KTCP_RING    8192u
 #define KTCP_MASK    (KTCP_RING - 1u)
 #define KTCP_FIONBIO 0x8004667eu
@@ -963,7 +963,7 @@ struct ktcp_slot {
 
 struct ktcp_ctx {
     struct ktcp_slot s[KTCP_MAX];
-    uint8_t tmp[2048];
+    uint8_t tmp[4096];
 };
 
 static struct ktcp_ctx *ktcp;
@@ -1038,7 +1038,7 @@ static void ktcp_thread(void *arg, int wait_result)
                     if (conn) {
                         s->state = KTCP_OPEN;
                         if (ktcp_logs < 16) { ktcp_logs++; IOLog("msmusb: ktcp[%u] connect %u OK\n", i, (unsigned)dport); }
-                    } else if (++s->open_ticks > 1500u) {
+                    } else if (++s->open_ticks > 4000u) {
                         s->err = 1; s->state = KTCP_OPEN;
                         if (ktcp_logs < 16) { ktcp_logs++; IOLog("msmusb: ktcp[%u] connect %u timeout\n", i, (unsigned)dport); }
                     }

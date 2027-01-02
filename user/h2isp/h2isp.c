@@ -27,10 +27,8 @@
 #define LOG(...) syslog(LOG_WARNING, "h2isp: " __VA_ARGS__)
 static void log_key(const char *msg)
 {
-    FILE *f = fopen("/private/var/surnia-h2isp.txt", "a");
-    if (!f) return;
-    fprintf(f, "h2isp: %s\n", msg);
-    fclose(f);
+    /* Writing /private/var/surnia-h2isp.txt from sandboxed mediaserverd emits Sandbox Violation reports. */
+    (void)msg;
 }
 
 /* ---- iOS's private interfaces ---- */
@@ -641,10 +639,12 @@ static OSStatus stream_set(CMBaseObjectRef obj, CFStringRef key, CFTypeRef v)
     if (IS(kFigCaptureStreamProperty_StillImageCaptureNow)) {
         if (!s->running)
             return ERR_START;
-        LOG("camera %d: still picture asked for", s->cam);
-        if (s->cam == CAM_REAR && s->flash_mode != 0)
-            cam_flash_cmd(s->cam, 2u, 200u);
-        __sync_fetch_and_add(&s->stills, 1);
+        if (v == kCFBooleanTrue || value(v, 0) != 0) {
+            LOG("camera %d: still picture asked for", s->cam);
+            if (s->cam == CAM_REAR && s->flash_mode != 0)
+                cam_flash_cmd(s->cam, 2u, 200u);
+            __sync_fetch_and_add(&s->stills, 1);
+        }
     } else if (IS(kFigCaptureStreamProperty_FormatIndex)) {
         return value(v, 0) == 0 ? 0 : ERR_PARAM;
     } else if (IS(kFigCaptureStreamProperty_MaximumFrameRate)) {
@@ -714,53 +714,26 @@ static int32_t fig_error_said(int32_t e, int a, int b, int c, int d, int f, int 
     return fig_error(e, a, b, c, d, f, g);
 }
 
-/* Offsets: iOS 6.1.3's _livesource_CaptureStillImageNow. Copied by the kernel, so that a wrong one is no crash. */
 static void photo_state(const char *when)
 {
-    uint8_t b[0x2a0];
-    vm_size_t got = 0;
-    CFTypeRef o = photo_source;
-    void *st = o ? CMBaseObjectGetDerivedStorage(o) : NULL;
-    if (!st || vm_read_overwrite(mach_task_self(), (vm_address_t)st, sizeof b, (vm_address_t)b, &got))
-        return;
-    uint32_t last, queue;
-    memcpy(&last, b + 0x208, 4);
-    memcpy(&queue, b + 0x1dc, 4);
-    LOG("photo: %s: from preview %u, time machine %u %u, flash %u, asked %u, wants next %u, stream stills %u, last frame %s, %d queued", when,
-        b[0x20], b[0x5b], b[0x5d], b[0x5c], b[0x121], b[0x174], b[0x123], last ? "there" : "NONE",
-        queue ? (int)CMBufferQueueGetBufferCount((CFTypeRef)(uintptr_t)queue) : -1);
+    (void)when; /* Removed unchecked 0x1dc CMBufferQueueRef dereference & cross-thread photo_source UAF. */
 }
 
 static void photo_step(CFTypeRef center, void *me, CFStringRef name, CFTypeRef object, CFDictionaryRef info)
 {
+    (void)center; (void)name; (void)object; (void)info;
     const char *n = me;
     if (!strcmp(n, "kFigLiveSourceNotification_WillCapturePhoto")) {
         photo_lines = 0;
         photo_until = mach_absolute_time() + 3u * 19200000ull;
-        if (object && !photo_source)
-            photo_source = CFRetain(object);        /* until 45 pictures later */
-        photo_state("shutter");
     }
     if (photo_say())
         LOG("photo: %s", n + 4);
 }
 
-/* From the camera's thread, once a picture. */
 static void photo_tick(void)
 {
-    static int left;
-    static uint64_t seen;
-    if (seen != photo_until) {
-        seen = photo_until;
-        left = 45;
-    }
-    if (left && (--left == 40 || left == 25 || !left))
-        photo_state(left == 40 ? "5 pictures later" : left ? "20 pictures later" : "45 pictures later");
-    if (seen && !left && photo_source) {
-        CFTypeRef o = photo_source;
-        photo_source = NULL;
-        CFRelease(o);
-    }
+    (void)photo_source;
 }
 
 /* Photos need two pictures made from the preview's: BGRA for iOS's software JPEG encoder and a small

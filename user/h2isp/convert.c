@@ -2,6 +2,7 @@
 
 #include <arm_neon.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef WT88047
@@ -402,7 +403,12 @@ static uint8_t clip(int v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
 static void whole_bgra(const struct pic *s, unsigned x, unsigned y, unsigned w, unsigned h, const struct pic *d)
 {
     const int sv = s->format == PIC_420V;
-    uint8_t line[8192 + 2], uv[8192 + 2];                               /* the camera's memory may be slow to read by the byte */
+    uint8_t *line = malloc(8192 + 2), *uv = malloc(8192 + 2);            /* heap: keep 16 KB off mediaserverd's worker stack */
+    if (!line || !uv) {
+        free(line);
+        free(uv);
+        return;
+    }
     for (unsigned j = 0; j < h; j++) {
         memcpy(line, s->p[0] + (y + j) * s->step[0] + x, w);
         if (!(j & 1))
@@ -422,6 +428,8 @@ static void whole_bgra(const struct pic *s, unsigned x, unsigned y, unsigned w, 
             }
         }
     }
+    free(line);
+    free(uv);
 }
 
 
@@ -438,7 +446,9 @@ int pic_transfer(const struct pic *s, unsigned x, unsigned y, unsigned w, unsign
         whole_bgra(s, x, y, w, h, d);
         return 0;
     }
-    uint16_t at[8192 + 2];                                              /* where each column starts */
+    uint16_t *at = malloc((d->w + 2) * sizeof(*at));                    /* heap: keep 16 KB off mediaserverd's worker stack */
+    if (!at)
+        return -1;
     for (unsigned i = 0; i < d->w + 2; i++)
         at[i] = (uint16_t)(x + i * w / d->w);
     for (unsigned j = 0; j < d->h; j++) {
@@ -491,5 +501,6 @@ int pic_transfer(const struct pic *s, unsigned x, unsigned y, unsigned w, unsign
             }
         }
     }
+    free(at);
     return 0;
 }
