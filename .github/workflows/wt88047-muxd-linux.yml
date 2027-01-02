@@ -1,0 +1,91 @@
+name: wt88047-muxd-linux
+
+# Cross-compiles WT88047 surnia_muxd (USB usbmux <-> 127.0.0.1 lockdownd bridge)
+# on ubuntu-22.04 using cached sbingner ld64 + Zig Darwin libc headers.
+
+on:
+  push:
+    branches: [debug/ios6, review/20270101]
+    paths:
+      - '.github/workflows/wt88047-muxd-linux.yml'
+      - 'user/muxd/**'
+      - 'kext/msmio/usbuser.h'
+      - 'kext/msmio/usbcore.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wt88047-muxd-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  muxd:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Cache sbingner ld64 toolchain and Zig
+        uses: actions/cache@v4
+        with:
+          path: |
+            /opt/ios-tc
+            /opt/zig
+          key: ios-tc-zig-h2isp-v1
+
+      - name: Install toolchain deps, ld64, and Zig Darwin headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang curl xz-utils file libtinfo5 zlib1g libxml2 libstdc++6
+          if [ ! -d /opt/ios-tc ]; then
+            curl -sfL -o /tmp/tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"
+            mkdir -p /opt/ios-tc
+            tar --lzma -xf /tmp/tc.tar.lzma -C /opt/ios-tc
+            rm -f /tmp/tc.tar.lzma
+          fi
+          if [ ! -d /opt/zig ]; then
+            ZIG_VER="0.13.0"
+            curl -sfL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz"
+            mkdir -p /opt/zig
+            tar -xJf /tmp/zig.tar.xz --strip-components=1 -C /opt/zig
+            rm -f /tmp/zig.tar.xz
+          fi
+          TC_DIR=$(find /opt/ios-tc -maxdepth 2 -type d -name bin | head -1)
+          RES_DIR=$(clang -print-resource-dir)
+          ZIG_INC=$(find /opt/zig/lib/libc/include -maxdepth 1 -type d -name 'any-macos-any' | head -1)
+          echo "TC_BIN=$TC_DIR" >> "$GITHUB_ENV"
+          echo "RES_INC=$RES_DIR/include" >> "$GITHUB_ENV"
+          echo "ZIG_INC=$ZIG_INC" >> "$GITHUB_ENV"
+
+      - name: Build surnia_muxd
+        run: |
+          LD="$TC_BIN/ld"
+          if "$LD" -platform_version ios 6.0 6.0 2>&1 | grep -q "unknown option"; then
+            VER_ARGS="-iphoneos_version_min 6.0"
+          else
+            VER_ARGS="-platform_version ios 6.0 6.0"
+          fi
+          mkdir -p out/muxd dist
+          CC="clang --target=armv7-apple-ios9.0 -arch armv7 -mfpu=neon -mthumb -fno-optimize-sibling-calls -DWT88047 -O2 -Wall -Werror -std=gnu11 -fvisibility=hidden -fno-stack-protector -Wno-incompatible-sysroot -Wno-unused-command-line-argument -nostdinc -isystem $RES_INC -isystem $ZIG_INC -Ikext/msmio -Iuser/muxd"
+          $CC -c user/muxd/surnia_muxd.c -o out/muxd/surnia_muxd.o
+          $CC -c kext/msmio/usbcore.c -o out/muxd/usbcore.o
+          "$LD" -arch armv7 $VER_ARGS -e _main -dead_strip \
+            out/muxd/surnia_muxd.o out/muxd/usbcore.o \
+            gpu/toolchain/stubs/IOKit.tbd \
+            gpu/toolchain/stubs/CoreFoundation.tbd \
+            gpu/toolchain/stubs/libSystem.tbd \
+            -o dist/surnia_muxd
+          file dist/surnia_muxd
+          (cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload surnia_muxd artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: wt88047-muxd-linux-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

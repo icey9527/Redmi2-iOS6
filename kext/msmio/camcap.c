@@ -93,10 +93,10 @@ static int rear_configure(int full)
         sensor_write8(REAR_ADDR, 0x4851, 0x32) ||
         sensor_rmw8(REAR_ADDR, 0x3033, 0, 0x20) ||
         sensor_write8(REAR_ADDR, 0x4837, 0x16) ||
-        rear_table(ov8865_binning_mode, sizeof ov8865_binning_mode / sizeof ov8865_binning_mode[0]) ||
         sensor_rmw8(REAR_ADDR, 0x3020, 0x08, 0) ||
         sensor_rmw8(REAR_ADDR, 0x031e, 0, 0x08) ||
         sensor_rmw8(REAR_ADDR, 0x3033, 0x02, 0) ||
+        rear_table(ov8865_binning_mode, sizeof ov8865_binning_mode / sizeof ov8865_binning_mode[0]) ||
         rear_table(ov8865_binning, sizeof ov8865_binning / sizeof ov8865_binning[0]))
         return -1;
     return rear_exposure(620u, 64u, 1248u);

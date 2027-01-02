@@ -24,6 +24,12 @@
 #include <stdint.h>
 
 #define MBHC_INT_RT_STS   0xf010u
+#define MBHC_INT_SET_TYPE 0xf011u
+#define MBHC_INT_POL_HI   0xf012u
+#define MBHC_INT_POL_LO   0xf013u
+#define MBHC_INT_LATCH_CLR 0xf014u
+#define MBHC_INT_EN_SET   0xf015u
+#define MBHC_INT_LATCH_STS 0xf018u
 #define MBHC_DET_CTL_1    0xf147u
 #define MBHC_DET_CTL_2    0xf150u
 #define MBHC_FSM_CTL      0xf151u
@@ -41,7 +47,7 @@
 
 /* Setup values, mainline pm8916_wcd_setup_mbhc() with WT88047's
  * hphl-jack-type-normally-open (plug-type bit4) and no GND NO bit. */
-#define MBHC_DET_CTL_1_VAL 0xb4u        /* L_DET_EN|INSERTION|MIC_CLAMP_AUTO|BIAS_EN */
+#define MBHC_DET_CTL_1_VAL 0xb5u        /* L_DET_EN|INSERTION|HPHL_NO|MIC_CLAMP_AUTO|BIAS_EN */
 #define MBHC_DET_CTL_2_VAL 0xf1u        /* pull-up 3.0|comp 0.9VDD|HPHL NO|100K to GND */
 #define MBHC_DBNC_VAL      0x98u        /* ins/rem 256 ms | button 16 ms */
 #define MBHC_FSM_VAL       0xb0u        /* FSM_EN | button ISRC 100 uA */

@@ -158,9 +158,9 @@ static void route_wt(int headphones_on)
         C(0x180) = 3u;                  /* RX1 = left */
         C(0x18c) = 4u;                  /* RX2 = right (speaker path had mono 3) */
         c(0x020, 3u, 3u);               /* RX1 + RX2 interpolators */
-        a(0xf19b, 0x02, 0x02);          /* HPH_L DAC held in reset */
-        a(0xf19b, 0x08, 0x08);          /* HPH_L DAC enable */
-        a(0xf19b, 0x02, 0);
+        a(0xf19b, 0x22, 0x02);          /* HPH_L DAC held in reset */
+        a(0xf19b, 0x28, 0x08);          /* HPH_L DAC enable */
+        a(0xf19b, 0x22, 0);
         a(0xf197, 0x30, 0x30);          /* HPH_L + HPH_R amplifiers */
         IOSleep(7);
         gpio_hp_sw[1] = 2u;             /* analog switch to the jack */
@@ -178,23 +178,32 @@ static void route_wt(int headphones_on)
     c(0x054, 1u, mute);
     LOG("wt88047 route: %s (hp_sw8=%u spk_amp117=%u rx1conn=%u rx2conn=%u)",
         headphones_on ? "headphones" : "speaker",
-        (unsigned)(gpio_hp_sw[1] & 1u), (unsigned)(gpio_spk_amp[1] & 1u),
+        (unsigned)((gpio_hp_sw[1] >> 1) & 1u), (unsigned)((gpio_spk_amp[1] >> 1) & 1u),
         (unsigned)C(0x180), (unsigned)C(0x18c));
 }
 
 static void mbhc_setup(void)
 {
     static const uint16_t mv[5] = { 75, 100, 120, 180, 500 };   /* WT88047 DTS */
+    rpm_ldo(13, 3075000u, 25u, 1);      /* vdd-micbias for MBHC */
+    a(MBHC_DIG_CLK_CTL, 0x08, 0x08);    /* MBHC clock FIRST before DET/FSM writes */
+    a(MBHC_MICB_2_EN, 0x01, 0);         /* clear MICB_2 pull-down */
     a(MBHC_DET_CTL_1, 0xff, MBHC_DET_CTL_1_VAL);
     a(MBHC_DET_CTL_2, 0xff, MBHC_DET_CTL_2_VAL);
     a(MBHC_DBNC_TIMER, 0xff, MBHC_DBNC_VAL);
     for (unsigned i = 0; i < 5; i++)
         a((uint16_t)(MBHC_BTN0_CTL + i), 0xfc, mbhc_btn_vref(mv[i]));
-    a(MBHC_FSM_CTL, 0xff, MBHC_FSM_VAL);
-    a(MBHC_DIG_CLK_CTL, 0x08, 0x08);    /* MBHC clock */
-    LOG("MBHC setup: det1=%02x det2=%02x fsm=%02x rt_sts=%02x result1=%02x",
-        ard(MBHC_DET_CTL_1), ard(MBHC_DET_CTL_2), ard(MBHC_FSM_CTL),
-        ard(MBHC_INT_RT_STS), ard(MBHC_RESULT_1));
+    /* Enable dual-edge detection and unmask MBHC interrupts (bits 7:3). */
+    a(MBHC_INT_SET_TYPE, 0xf8, 0xf8);
+    a(MBHC_INT_POL_HI, 0xf8, 0xf8);
+    a(MBHC_INT_POL_LO, 0xf8, 0xf8);
+    a(MBHC_INT_LATCH_CLR, 0xf8, 0xf8);
+    a(MBHC_INT_EN_SET, 0xf8, 0xf8);
+    a(MBHC_FSM_CTL, 0xff, MBHC_FSM_VAL); /* FSM_EN LAST */
+    LOG("MBHC setup: clk=%02x micb2=%02x det1=%02x det2=%02x fsm=%02x rt=%02x lat=%02x r1=%02x",
+        ard(MBHC_DIG_CLK_CTL), ard(MBHC_MICB_2_EN), ard(MBHC_DET_CTL_1),
+        ard(MBHC_DET_CTL_2), ard(MBHC_FSM_CTL), ard(MBHC_INT_RT_STS),
+        ard(MBHC_INT_LATCH_STS), ard(MBHC_RESULT_1));
 }
 
 static void jack_thread(void *arg, int wait_result)
@@ -210,6 +219,8 @@ static void jack_thread(void *arg, int wait_result)
         LOG("wt88047: no audio/maps, jack detection off");
         return;
     }
+    gpio_hp_sw[0] = (1u << 9);
+    gpio_spk_amp[0] = (1u << 9);
     mbhc_setup();
     int force = 0;
     PE_parse_boot_argn("msmjack", &force, sizeof force);
@@ -227,20 +238,23 @@ static void jack_thread(void *arg, int wait_result)
         IOSleep(100);
         uint8_t rt = ard(MBHC_INT_RT_STS);
         if (rt != last_rt) {
-            LOG("MBHC rt_sts %02x -> %02x (switch=%u ins_rem=%u press=%u rel=%u)",
+            LOG("MBHC rt %02x -> %02x (sw=%u ir=%u ir1=%u pr=%u rl=%u lat=%02x)",
                 last_rt, rt, !!(rt & MBHC_RT_SWITCH), !!(rt & MBHC_RT_INS_REM),
-                !!(rt & MBHC_RT_BTN_PRESS), !!(rt & MBHC_RT_BTN_REL));
+                !!(rt & MBHC_RT_INS_REM1), !!(rt & MBHC_RT_BTN_PRESS),
+                !!(rt & MBHC_RT_BTN_REL), ard(MBHC_INT_LATCH_STS));
             last_rt = rt;
         }
         uint8_t result = (rt & MBHC_RT_BTN_PRESS) ? ard(MBHC_RESULT_1) : 0;
         switch (jack_sample(&s, rt, result, 3)) {
         case JACK_EV_INSERT:
             LOG("headset inserted (%s)", s.headset ? "4-pole headset" : "3-pole headphone");
+            a(MBHC_DET_CTL_1, 0x20, 0); /* flip to removal detection */
             route_wt(1);
             audio_jack(1);
             break;
         case JACK_EV_REMOVE:
             LOG("headset removed");
+            a(MBHC_DET_CTL_1, 0x20, 0x20); /* flip to insertion detection */
             route_wt(0);
             audio_jack(0);
             break;
