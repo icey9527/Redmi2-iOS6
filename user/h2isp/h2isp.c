@@ -588,6 +588,8 @@ static void cam_flash_cmd(int cam, uint64_t mode, uint64_t ms)
     log_key(kb);
 }
 
+extern CFTypeID CFStringGetTypeID(void);
+
 static int parse_flash_mode(CFTypeRef v)
 {
     if (!v)
