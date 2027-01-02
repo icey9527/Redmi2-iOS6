@@ -16,6 +16,7 @@ struct tone {
     uint32_t skip, steady;
     uint64_t sum[4];            /* this picture's samples per place */
     uint32_t n, slow;           /* slow: longest frame allowed, in lines */
+    int swap_rb;                /* 1 when sensor outputs RGGB instead of BGGR (WT88047 front OV2680) */
 };
 
 /* `turned`: upside down, as a 4S's front camera sees it (this one is built in the other way

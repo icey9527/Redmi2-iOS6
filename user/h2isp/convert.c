@@ -65,8 +65,8 @@ static void lut_make(struct tone *t)
         }
     uint32_t gain[4];                   /* by colour, not by position: the enum order differs per sensor */
     gain[P_GR] = gain[P_GB] = 256;
-    gain[P_R] = t->wr;
-    gain[P_B] = t->wb;
+    gain[t->swap_rb ? P_B : P_R] = t->wr;
+    gain[t->swap_rb ? P_R : P_B] = t->wb;
     for (int p = 0; p < 4; p++)
         for (uint32_t v = 0; v < 1024; v++) {
             uint32_t x = v <= BLACK ? 0 : (v - BLACK) * gain[p] / 60u;     /* 256 * 959 / 60 = 4092 */
@@ -189,6 +189,11 @@ void rear_picture(struct tone *t, const uint8_t *raw, unsigned line, unsigned w,
                 G = vbslq_u8(even, X, m);
                 B = vbslq_u8(even, m, H);
             }
+            if (t->swap_rb) {
+                uint8x16_t tmp_ = R;
+                R = B;
+                B = tmp_;
+            }
             uint16x8_t lo = vmull_u8(vget_low_u8(R), vdup_n_u8(77)), hi = vmull_u8(vget_high_u8(R), vdup_n_u8(77));
             lo = vmlal_u8(lo, vget_low_u8(G), vdup_n_u8(150));
             hi = vmlal_u8(hi, vget_high_u8(G), vdup_n_u8(150));
@@ -251,7 +256,8 @@ int tone_next(struct tone *t, struct expo *e)
 
     /* white: on average the world is grey; slowly, within what daylight and lamps need */
     if (g > 12 && g < 700) {
-        uint32_t wr = 256 * g / m[P_R], wb = 256 * g / m[P_B];
+        uint32_t mr = m[t->swap_rb ? P_B : P_R], mb = m[t->swap_rb ? P_R : P_B];
+        uint32_t wr = 256 * g / mr, wb = 256 * g / mb;
         wr = wr < 280 ? 280 : wr > 700 ? 700 : wr;
         wb = wb < 280 ? 280 : wb > 760 ? 760 : wb;
         uint32_t f = t->steady < 6 ? 2 : 8, nr = (t->wr * (f - 1) + wr) / f, nb = (t->wb * (f - 1) + wb) / f;

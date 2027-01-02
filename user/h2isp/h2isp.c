@@ -270,8 +270,12 @@ static void *stream_thread(void *arg)
 #else
         s->cam == CAM_REAR
 #endif
-    ))
+    )) {
         tone_start(tone, 0);
+#ifdef WT88047
+        tone->swap_rb = (s->cam == CAM_FRONT);
+#endif
+    }
     while (!kr && s->run) {
         in[0] = seq;
         in[1] = 500;
