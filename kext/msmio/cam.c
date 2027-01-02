@@ -28,8 +28,10 @@ static volatile uint32_t *cci, *gcc, *pins;     /* pins: GPIO 26 to 35 */
 static volatile uint32_t *af_pwdm;              /* GPIO 120: VCM AF_PWDM */
 #define P_REAR_PWDN 34u
 #define REAR_ID_REG 0x300bu
+#define FRONT_ID_REG 0x300au
 #else
 #define REAR_ID_REG 0u
+#define FRONT_ID_REG 0u
 #endif
 
 static uint32_t rd(volatile uint32_t *p) { uint32_t v = *p; __asm__ volatile("dsb sy" ::: "memory"); return v; }
@@ -204,12 +206,15 @@ static void all_off(void)
 {
 #ifdef WT88047
     out(P_REAR_PWDN, 0, 0);
-    out(P_REAR_RESET, 0, 2);
+    out(P_REAR_RESET, 0, 0);
+    out(P_FRONT_STANDBY, 0, 0);
+    out(P_FRONT_RESET, 0, 2);
     if (af_pwdm) {
         wr(af_pwdm + 1, 0u);
         wr(af_pwdm, 1u << 9);
     }
     branch(0x52018, 0);
+    branch(0x53018, 0);
 #else
     out(P_FRONT_RESET, 0, 0);
     out(P_REAR_RESET, 0, 1);
@@ -278,7 +283,7 @@ static void ask(int cam, const char *name, uint16_t want)
 {
     sensor_power(cam, 1);
     if (!cci_reset(cam == CAM_FRONT))
-        sensor_read(cam == CAM_FRONT ? FRONT_ADDR : REAR_ADDR, cam == CAM_FRONT ? 0u : REAR_ID_REG, &cs.id[cam]);
+        sensor_read(cam == CAM_FRONT ? FRONT_ADDR : REAR_ADDR, cam == CAM_FRONT ? FRONT_ID_REG : REAR_ID_REG, &cs.id[cam]);
     LOG("%s: chip ID %04x, %s", name, cs.id[cam], cs.id[cam] == want ? "as expected" : "NOT the expected one");
     if (cam == CAM_REAR && cs.id[cam] == want) {
         cs.motor = 0x0c;

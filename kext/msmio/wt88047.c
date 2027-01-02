@@ -333,7 +333,10 @@ static int install_halt_hook(int loud)
                   (uint32_t)(uintptr_t)pe);
         return 0;
     }
-    spmi_read(PM8916_SID_0, 0x801u, &pon_rev); /* PON revision: enable-bit home */
+    if (spmi_read(PM8916_SID_0, 0x801u, &pon_rev) != 0) {
+        pon_rev = 3u; /* WT88047 PM8916 rev 3 fallback */
+        IOLog("msmwt: pon_rev read failed, defaulting to 3\n");
+    }
     uint8_t ctl = 0, ctl2 = 0;
     int armed = pon_arm(PON_TYPE_SHUTDOWN, &ctl, &ctl2);
     prev_halt = vt[0x374u / 4u];

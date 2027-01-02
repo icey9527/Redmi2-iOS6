@@ -187,18 +187,19 @@ static void mbhc_setup(void)
     static const uint16_t mv[5] = { 75, 100, 120, 180, 500 };   /* WT88047 DTS */
     rpm_ldo(13, 3075000u, 25u, 1);      /* vdd-micbias for MBHC */
     a(MBHC_DIG_CLK_CTL, 0x08, 0x08);    /* MBHC clock FIRST before DET/FSM writes */
-    a(MBHC_MICB_2_EN, 0x01, 0);         /* clear MICB_2 pull-down */
+    a(MBHC_MICB_2_EN, 0x20, 0);         /* clear MICB_2 pull-down (BIT(5)!) */
     a(MBHC_DET_CTL_1, 0xff, MBHC_DET_CTL_1_VAL);
     a(MBHC_DET_CTL_2, 0xff, MBHC_DET_CTL_2_VAL);
     a(MBHC_DBNC_TIMER, 0xff, MBHC_DBNC_VAL);
     for (unsigned i = 0; i < 5; i++)
         a((uint16_t)(MBHC_BTN0_CTL + i), 0xfc, mbhc_btn_vref(mv[i]));
-    /* Enable dual-edge detection and unmask MBHC interrupts (bits 7:3). */
+    /* Enable dual-edge detection and unmask MBHC interrupts (bits 7:3).
+     * 0xf014 (LATCH_CLR) is W1C and 0xf015 (EN_SET) is W1S: write directly. */
     a(MBHC_INT_SET_TYPE, 0xf8, 0xf8);
     a(MBHC_INT_POL_HI, 0xf8, 0xf8);
     a(MBHC_INT_POL_LO, 0xf8, 0xf8);
-    a(MBHC_INT_LATCH_CLR, 0xf8, 0xf8);
-    a(MBHC_INT_EN_SET, 0xf8, 0xf8);
+    spmi_write(PM8916_SID_1, MBHC_INT_LATCH_CLR, 0xf8);
+    spmi_write(PM8916_SID_1, MBHC_INT_EN_SET, 0xf8);
     a(MBHC_FSM_CTL, 0xff, MBHC_FSM_VAL); /* FSM_EN LAST */
     LOG("MBHC setup: clk=%02x micb2=%02x det1=%02x det2=%02x fsm=%02x rt=%02x lat=%02x r1=%02x",
         ard(MBHC_DIG_CLK_CTL), ard(MBHC_MICB_2_EN), ard(MBHC_DET_CTL_1),
@@ -237,15 +238,24 @@ static void jack_thread(void *arg, int wait_result)
     for (;;) {
         IOSleep(100);
         uint8_t rt = ard(MBHC_INT_RT_STS);
-        if (rt != last_rt) {
-            LOG("MBHC rt %02x -> %02x (sw=%u ir=%u ir1=%u pr=%u rl=%u lat=%02x)",
+        uint8_t lat = ard(MBHC_INT_LATCH_STS);
+        if (rt != last_rt || (lat & 0xf8u)) {
+            LOG("MBHC rt %02x -> %02x (sw=%u ir=%u ir1=%u pr=%u rl=%u lat=%02x det1=%02x r1=%02x)",
                 last_rt, rt, !!(rt & MBHC_RT_SWITCH), !!(rt & MBHC_RT_INS_REM),
                 !!(rt & MBHC_RT_INS_REM1), !!(rt & MBHC_RT_BTN_PRESS),
-                !!(rt & MBHC_RT_BTN_REL), ard(MBHC_INT_LATCH_STS));
+                !!(rt & MBHC_RT_BTN_REL), lat, ard(MBHC_DET_CTL_1), ard(MBHC_RESULT_1));
             last_rt = rt;
+            if (lat & 0xf8u)
+                spmi_write(PM8916_SID_1, MBHC_INT_LATCH_CLR, (uint8_t)(lat & 0xf8u));
         }
         uint8_t result = (rt & MBHC_RT_BTN_PRESS) ? ard(MBHC_RESULT_1) : 0;
-        switch (jack_sample(&s, rt, result, 3)) {
+        enum jack_event ev = jack_sample(&s, rt, result, 3);
+        /* Fallback for pulse-only switch IRQ missed between 100 ms polls. */
+        if (ev == JACK_EV_NONE && (lat & MBHC_RT_SWITCH) && !(rt & MBHC_RT_SWITCH)) {
+            s.in = !s.in;
+            ev = s.in ? JACK_EV_INSERT : JACK_EV_REMOVE;
+        }
+        switch (ev) {
         case JACK_EV_INSERT:
             LOG("headset inserted (%s)", s.headset ? "4-pole headset" : "3-pole headphone");
             a(MBHC_DET_CTL_1, 0x20, 0); /* flip to removal detection */

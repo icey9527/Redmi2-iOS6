@@ -22,7 +22,7 @@ static volatile uint32_t *cap_regs, *cap_smmu;      /* 0x01b00000 + 0x11000; 0x0
 /* Also straight into ramoops: a hang then tells its step. */
 #define STEP(fmt, ...) do { char b_[240]; snprintf(b_, sizeof b_, "msmcam: " fmt "\n", ##__VA_ARGS__); gpu_ramlog(b_); } while (0)
 
-static int sensor_write(uint8_t addr7, uint16_t reg, uint16_t v)
+__attribute__((unused)) static int sensor_write(uint8_t addr7, uint16_t reg, uint16_t v)
 {
     wr(C(LOAD(0)), CMD_PARAM | (uint32_t)addr7 << 4);
     wr(C(LOAD(0)), CMD_WRITE | 4u << 4 | (uint32_t)(reg >> 8) << 8 | (uint32_t)(reg & 0xff) << 16 | (uint32_t)(v >> 8) << 24);
@@ -126,6 +126,60 @@ static int rear_exposure(uint32_t lines, uint32_t gain, uint32_t frame)
 }
 #endif
 
+#ifdef WT88047
+#define FRONT_ADDR 0x10u
+static int front_mclk_xo;
+
+static const struct s5k_reg ov2680_init[] = {
+    { 0x3016, 0x1c },
+    { 0x3503, 0x03 },                   /* manual exposure & gain */
+    { 0x3603, 0x39 }, { 0x3604, 0x24 }, { 0x3621, 0x37 },
+    { 0x3701, 0x64 }, { 0x3705, 0x3c }, { 0x370c, 0x50 }, { 0x370d, 0xc0 }, { 0x3718, 0x88 },
+    { 0x3781, 0x80 }, { 0x3784, 0x0c }, { 0x3789, 0x60 },
+    { 0x4000, 0x81 }, { 0x4008, 0x00 }, { 0x4009, 0x03 },
+    { 0x4602, 0x02 },
+    { 0x481f, 0x36 }, { 0x4825, 0x36 },
+    { 0x5002, 0x30 },
+    { 0x5708, 0x01 },
+    { 0x5780, 0x3e }, { 0x5788, 0x02 }, { 0x578e, 0x08 }, { 0x578f, 0x0c }, { 0x5792, 0x00 },
+    /* 800x600 2x2 binned RAW10 BGGR, HTS=1704, VTS=1294 (~30 fps) */
+    { 0x370a, 0x23 },
+    { 0x3800, 0x00 }, { 0x3801, 0x08 }, { 0x3802, 0x00 }, { 0x3803, 0x08 },
+    { 0x3804, 0x06 }, { 0x3805, 0x47 }, { 0x3806, 0x04 }, { 0x3807, 0xb7 },
+    { 0x3808, 0x03 }, { 0x3809, 0x20 }, { 0x380a, 0x02 }, { 0x380b, 0x58 },
+    { 0x380c, 0x06 }, { 0x380d, 0xa8 }, { 0x380e, 0x05 }, { 0x380f, 0x0e },
+    { 0x3810, 0x00 }, { 0x3811, 0x00 }, { 0x3812, 0x00 }, { 0x3813, 0x00 },
+    { 0x3814, 0x31 }, { 0x3815, 0x31 },
+    { 0x5704, 0x03 }, { 0x5705, 0x20 }, { 0x5706, 0x02 }, { 0x5707, 0x58 },
+    { 0x3820, 0xc2 }, { 0x3821, 0x01 },
+};
+
+static int front_exposure(uint32_t lines, uint32_t gain, uint32_t frame)
+{
+    uint32_t exp = lines << 4;
+    uint32_t g = gain << 2;
+    if (g > 1023u) g = 1023u;
+    const struct s5k_reg t[] = {
+        { 0x380e, (uint8_t)(frame >> 8) }, { 0x380f, (uint8_t)frame },
+        { 0x3500, (uint8_t)(exp >> 16) }, { 0x3501, (uint8_t)(exp >> 8) }, { 0x3502, (uint8_t)exp },
+        { 0x350a, (uint8_t)(g >> 8) }, { 0x350b, (uint8_t)g },
+    };
+    return rear_table(t, sizeof t / sizeof t[0]);
+}
+
+static int front_configure(void)
+{
+    if (sensor_write8(FRONT_ADDR, 0x0103, 1))
+        return -1;
+    IOSleep(10);
+    if (sensor_write8(FRONT_ADDR, 0x0100, 0) ||
+        sensor_write8(FRONT_ADDR, 0x3081, 0x00) ||
+        sensor_write8(FRONT_ADDR, 0x3082, front_mclk_xo ? 0x45u : 0x37u) ||
+        rear_table(ov2680_init, sizeof ov2680_init / sizeof ov2680_init[0]))
+        return -1;
+    return front_exposure(1200u, 64u, 1294u);
+}
+#else
 enum { OP_W, OP_SET, OP_CLR, OP_WAIT1, OP_WAIT0, OP_MCU };
 static const struct { uint16_t reg, val; uint8_t op; } front_setup[] = {
 #define W(r, v)     { r, v, OP_W }
@@ -198,6 +252,7 @@ static int front_configure(void)
     STEP("front: the sensor's controller still works on its mode (%u)", v);
     return 0;
 }
+#endif
 
 static const uint32_t cap_branch[] = {
     0x50004,                                            /* ISPIF's registers */
@@ -241,10 +296,10 @@ static int cap_receiver(void)
     wr(PHY(0x1ec), 1);
     wr(PHY(0x1f4), 1);
 #ifdef WT88047
-    wr(PHY(0x144), 0x3fu);                              /* clock lane (1) + four data lanes (0, 2, 3, 4) */
-    for (uint32_t l = 0; l < 5u; l++) {
+    wr(PHY(0x144), cap_unit ? 7u : 0x3fu);              /* front: clk+1 lane; rear: clk+4 lanes */
+    for (uint32_t l = 0; l < (cap_unit ? 3u : 5u); l++) {
         wr(PHY(0x40 * l + 4), 0x10);
-        wr(PHY(0x40 * l + 8), 0x18);                    /* settle count for 360 MHz link / 200 MHz timer */
+        wr(PHY(0x40 * l + 8), 0x18);                    /* settle count */
         wr(PHY(0x1ac + 4 * l), 0x3f);
         wr(PHY(0x1cc + 4 * l), 0x3f);
     }
@@ -262,12 +317,16 @@ static int cap_receiver(void)
         STEP("decoder: no end of reset (%08x)", rd(CSID(0x68)));
     wr(CSID(0x60), 0xffffffffu);
 #ifdef WT88047
-    wr(CSID(0x04), 0x43203);
+    wr(CSID(0x04), cap_unit ? 0x43200u : 0x43203u);     /* front: 1 lane; rear: 4 lanes */
 #else
     wr(CSID(0x04), cap_unit ? 0x43200 : 0x43201);
 #endif
     wr(CSID(0x08), cap_unit << 17 | 0xfu);              /* which PHY */
+#ifdef WT88047
+    wr(CSID(0x10), 0x122bu);                            /* RAW10 on both OV8865 and OV2680 */
+#else
     wr(CSID(0x10), cap_unit ? 0x121e : 0x122b);         /* channel 0: type 1e, YUV 4:2:2, or 2b, raw 10 */
+#endif
     wr(CSID(0x20), cap_unit ? 0x13 : 0x23);
     wr(CSID(0x24), 0x13);
     wr(CSID(0x64), 0x7fffffffu);

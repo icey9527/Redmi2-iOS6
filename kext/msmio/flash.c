@@ -32,15 +32,22 @@ static uint32_t now_ms(void) { return (uint32_t)(mach_absolute_time() / 19200u);
 static void apply_locked(void)
 {
     int en, fl;
+    int prev_en = (gpio_en[1] & 2u) != 0;
     flash_levels(state.mode, &en, &fl);
     /* FLASH first when turning off, EN first when turning on: never
      * present EN=0 with FLASH=1, and let the charge pump soft-start
      * in torch mode before a pulse raises FLASH. */
     if (!fl)
         gpio_flash[1] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
     gpio_en[1] = en ? 2u : 0;           /* IN_OUT bit1 = output level */
-    if (fl)
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (fl) {
+        if (!prev_en)
+            IODelay(2500);              /* OCP8110 charge-pump soft-start before FLASH */
         gpio_flash[1] = 2u;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void watchdog(void *arg, int wait_result)
@@ -92,9 +99,10 @@ int flash_set(int mode, uint32_t ms)
         return -2;
     }
     apply_locked();
-    LOG("mode %d%s%u ms (en=%u flash=%u)", (int)state.mode,
+    LOG("mode %d%s%u ms (en=%08x/%08x fl=%08x/%08x)", (int)state.mode,
         mode == FLASH_PULSE ? " pulse " : " ", used,
-        (unsigned)((gpio_en[1] >> 1) & 1u), (unsigned)((gpio_flash[1] >> 1) & 1u));
+        (unsigned)gpio_en[0], (unsigned)gpio_en[1],
+        (unsigned)gpio_flash[0], (unsigned)gpio_flash[1]);
     lck_mtx_unlock(lock);
     return (int)state.mode;
 }
@@ -110,12 +118,14 @@ void flash_start(void)
         LOG("map/lock failed, flash unavailable");
         return;
     }
-    /* Outputs low before OE, drive-strength 2 (bits 8:6 = 1), no pull,
-     * function 0: the mainline DTS camera_flash_default state. */
+    /* Outputs low before OE, drive-strength 2 mA (bits 8:6 = 0), pull-down (bits 1:0 = 1),
+     * function 0: exact stock DTB ocp8110_pins/en_default state. */
     gpio_flash[1] = 0;
     gpio_en[1] = 0;
-    gpio_en[0] = (1u << 9) | (1u << 6);
-    gpio_flash[0] = (1u << 9) | (1u << 6);
+    __asm__ volatile("dsb sy" ::: "memory");
+    gpio_en[0] = (1u << 9) | 1u;
+    gpio_flash[0] = (1u << 9) | 1u;
+    __asm__ volatile("dsb sy" ::: "memory");
     flash_off(&state);
     ready = 1;
     void *th;

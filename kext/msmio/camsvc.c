@@ -138,8 +138,37 @@ static void sensor_power(int cam, int on)
         return;
     }
 #ifdef WT88047
-    if (cam != CAM_REAR)
+    if (cam == CAM_FRONT) {
+        /* Silence rear + VCM + MCLK0 so shared 0x10 CCI address never collides. */
+        out(P_REAR_PWDN, 0, 0);
+        out(P_REAR_RESET, 0, 0);
+        if (af_pwdm) {
+            wr(af_pwdm + 1, 0u);
+            wr(af_pwdm, 1u << 9);
+        }
+        branch(0x52018, 0);
+        rpm_ldo(6, 1800000u, 100u, 1);
+        rpm_ldo(2, 1200000u, 100u, 1);
+        IOSleep(5);
+        rpm_ldo(17, 2850000u, 150u, 1);
+        IOSleep(5);
+        clocks_on();
+        wr(PIN(P_MCLK1, 0), 1u << 2);
+        out(P_FRONT_STANDBY, 0, 5);
+        out(P_FRONT_STANDBY, 1, 10);
+        out(P_FRONT_RESET, 0, 5);
+        out(P_FRONT_RESET, 1, 10);
+        front_mclk_xo = rcg(0x53000, 1, 1, 3, 100) != 0;
+        if (front_mclk_xo)
+            rcg(0x53000, 0, 0, 0, 0);
+        branch(0x53018, 1);
+        IOSleep(10);
         return;
+    }
+    /* Isolate front before touching rear (shared 0x10). */
+    out(P_FRONT_STANDBY, 0, 0);
+    out(P_FRONT_RESET, 0, 0);
+    branch(0x53018, 0);
     out(P_REAR_RESET, 0, 1);
     rpm_ldo(6, 1800000u, 100u, 1);      /* dovdd 1.8V (shared: never turn off) */
     rpm_ldo(17, 2850000u, 150u, 1);     /* avdd 2.85V (never turn off; active NPM) */
@@ -200,6 +229,11 @@ static void cam_stop(void)
         motor_off();
         sensor_write8(REAR_ADDR, 0x0100, 0);
     }
+#ifdef WT88047
+    else if (cs.cam == CAM_FRONT) {
+        sensor_write8(FRONT_ADDR, 0x0100, 0);
+    }
+#endif
     cap_power(0);
     sensor_power(cs.cam, 0);
     STEP("off after %u pictures (%u not taken)", cs.seq, cs.dropped);
@@ -212,7 +246,7 @@ static IOReturn cam_go(void *owner, int cam, int mode)
     if (cs.owner && cs.owner != owner)
         return kIOReturnExclusiveAccess;
 #ifdef WT88047
-    if (cam != CAM_REAR || mode)
+    if (mode)
         return kIOReturnUnsupported;
 #endif
     cam_stop();
@@ -235,8 +269,8 @@ static IOReturn cam_go(void *owner, int cam, int mode)
     cs.cam = cam;
     cs.mode = cam == CAM_REAR ? mode : 0;
 #ifdef WT88047
-    cs.line = 2040u;
-    cs.rows = 1224u;
+    cs.line = cam == CAM_FRONT ? 1000u : 2040u;
+    cs.rows = cam == CAM_FRONT ? 600u : 1224u;
 #else
     cs.line = cam == CAM_FRONT ? 1280u : mode ? 3200u : 1600u;
     cs.rows = cam == CAM_FRONT ? 480u : mode ? 1920u : 960u;
@@ -252,10 +286,16 @@ static IOReturn cam_go(void *owner, int cam, int mode)
     cs.owner = owner;           /* from here on cam_stop undoes it all */
     uint16_t id = 0;
     const char *step = "cci";
-    int bad = cci_reset(cam == CAM_FRONT);
+    int bad = cci_reset(
+#ifdef WT88047
+        0
+#else
+        cam == CAM_FRONT
+#endif
+    );
     if (!bad) {
         step = "id";
-        bad = sensor_read(cam == CAM_FRONT ? FRONT_ADDR : REAR_ADDR, cam == CAM_FRONT ? 0u : REAR_ID_REG, &id);
+        bad = sensor_read(cam == CAM_FRONT ? FRONT_ADDR : REAR_ADDR, cam == CAM_FRONT ? FRONT_ID_REG : REAR_ID_REG, &id);
     }
     if (!bad) {
         step = "cap_pwr";
@@ -269,7 +309,11 @@ static IOReturn cam_go(void *owner, int cam, int mode)
     }
     if (!bad) {
         step = "stream_on";
+#ifdef WT88047
+        bad = sensor_write8(cam == CAM_FRONT ? FRONT_ADDR : REAR_ADDR, 0x0100, 1);
+#else
         bad = cam == CAM_FRONT ? sensor_write(FRONT_ADDR, 0x3400, 0x7a24) : sensor_write8(REAR_ADDR, 0x0100, 1);
+#endif
     }
     if (bad) {
         IOLog("msmcam: start failed at %s cam=%d id=%04x status=%08x\n", step, cam, id, last_status);
@@ -338,7 +382,7 @@ struct camuc {
 
 static IOReturn uc_method(struct camuc *u, uint32_t sel, struct camargs *a, void *dispatch, void *target, void *ref)
 {
-    static const uint8_t nin[CAM_NSEL] = { 2, 0, 2, 3, 1, 0, 1 }, nout[CAM_NSEL] = { 4, 0, 4, 0, 0, 3, 0 };
+    static const uint8_t nin[CAM_NSEL] = { 2, 0, 2, 3, 1, 0, 2, 1 }, nout[CAM_NSEL] = { 4, 0, 4, 0, 0, 3, 1, 0 };
     if (!u->owner)
         return kIOReturnNotReady;
     if (sel >= CAM_NSEL || a->nin < nin[sel] || a->nout < nout[sel])
@@ -383,7 +427,7 @@ static IOReturn uc_method(struct camuc *u, uint32_t sel, struct camargs *a, void
     case CAM_START:
         rc = in[0] > 1 || in[1] > 1 ? kIOReturnBadArgument : cam_go(u, (int)in[0], (int)in[1]);
 #ifdef WT88047
-        o[0] = 1632u;
+        o[0] = cs.cam == CAM_FRONT ? 800u : 1632u;
 #else
         o[0] = cs.cam == CAM_FRONT ? 640u : cs.mode ? 2560u : 1280u;
 #endif
@@ -398,9 +442,17 @@ static IOReturn uc_method(struct camuc *u, uint32_t sel, struct camargs *a, void
         }
         break;
     case CAM_EXPOSE:
+#ifdef WT88047
+        rc = cs.owner != u || in[1] < 32 || in[1] > 512 || in[2] > 0xffff || in[0] + 13 > in[2] || !in[0]
+                 ? kIOReturnBadArgument
+                 : (cs.cam == CAM_FRONT ? front_exposure((uint32_t)in[0], (uint32_t)in[1], (uint32_t)in[2])
+                                        : rear_exposure((uint32_t)in[0], (uint32_t)in[1], (uint32_t)in[2]))
+                     ? kIOReturnIOError : kIOReturnSuccess;
+#else
         rc = cs.owner != u || cs.cam != CAM_REAR || in[1] < 32 || in[1] > 512 || in[2] > 0xffff || in[0] + 13 > in[2] || !in[0]
                  ? kIOReturnBadArgument
                  : rear_exposure((uint32_t)in[0], (uint32_t)in[1], (uint32_t)in[2]) ? kIOReturnIOError : kIOReturnSuccess;
+#endif
         break;
     case CAM_FOCUS:
         rc = cs.owner != u || cs.cam != CAM_REAR || !cs.motor || in[0] > 1023 ? kIOReturnUnsupported
@@ -447,8 +499,10 @@ static void uc_done(struct camuc *u)
     if (!cs.lock)
         return;
     lck_mtx_lock(cs.lock);
-    if (cs.owner == u)
+    if (cs.owner == u) {
         cam_stop();
+        flash_set(0, 0);                /* never leave LED lit if client dies */
+    }
     lck_mtx_unlock(cs.lock);
 }
 

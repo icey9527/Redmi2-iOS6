@@ -47,7 +47,7 @@
 
 /* Setup values, mainline pm8916_wcd_setup_mbhc() with WT88047's
  * hphl-jack-type-normally-open (plug-type bit4) and no GND NO bit. */
-#define MBHC_DET_CTL_1_VAL 0xb5u        /* L_DET_EN|INSERTION|HPHL_NO|MIC_CLAMP_AUTO|BIAS_EN */
+#define MBHC_DET_CTL_1_VAL 0xb5u        /* L_DET_EN|INSERTION|HPHL_NO|MIC_CLAMP_AUTO|MBHC_BIAS_EN(bit0) */
 #define MBHC_DET_CTL_2_VAL 0xf1u        /* pull-up 3.0|comp 0.9VDD|HPHL NO|100K to GND */
 #define MBHC_DBNC_VAL      0x98u        /* ins/rem 256 ms | button 16 ms */
 #define MBHC_FSM_VAL       0xb0u        /* FSM_EN | button ISRC 100 uA */

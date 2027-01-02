@@ -340,7 +340,7 @@ static void ep0_apply(void)
         wr(CI_DEVICEADDR, CI_DEVICEADDR_VALUE(dev.address));
     const struct usb_setup *s = &ep0_pending;
     if (s->b_request == 9)                      /* SET_CONFIGURATION */
-        bulk_enable(dev.configuration == USB_CONFIG_VALUE);
+        bulk_enable(dev.configuration >= USB_CONFIG_VALUE);
     if ((s->b_request == 1 || s->b_request == 3) &&
         (s->bm_request_type & 0x1fu) == 2 && s->w_value == 0) {
         unsigned num = s->w_index & 0x0fu;      /* endpoint halt */
@@ -389,7 +389,7 @@ static void ep0_setup(void)
     enum usb_ep0_action act = usb_ep0_setup(&dev, &s, &data, &len);
     n_setup++;
     if (n_setup <= 64)
-        IOLog("msmusb: setup %02x/%u v %04x i %04x l %u -> %s %u\n",
+        IOLog("msmusb: setup %02x/%02x v %04x i %04x l %u -> %s %u\n",
               s.bm_request_type, s.b_request, s.w_value, s.w_index, s.w_length,
               act == USB_EP0_DATA_IN ? "data" : act == USB_EP0_STATUS ? "status" : "stall",
               len);
@@ -450,6 +450,10 @@ static void bus_reset(void)
     usb_dev_reset(&dev);
     bulk_on = 0;
     ep0_state = EP0_IDLE;
+    if (mux_lock) lck_mtx_lock(mux_lock);
+    rx_head = rx_tail = tx_head = tx_tail = 0;
+    tx_need_zlp = 0;
+    if (mux_lock) lck_mtx_unlock(mux_lock);
     wr(CI_DEVICEADDR, 0);
     for (unsigned num = 0; num < NEP; num++) {
         ep_flush(num, 0);
@@ -677,6 +681,10 @@ static int gadget_start(void)
     usb_dev_reset(&dev);
     bulk_on = 0;
     ep0_state = EP0_IDLE;
+    if (mux_lock) lck_mtx_lock(mux_lock);
+    rx_head = rx_tail = tx_head = tx_tail = 0;
+    tx_need_zlp = 0;
+    if (mux_lock) lck_mtx_unlock(mux_lock);
     mux_logged = 0;
     if (mux_lock) lck_mtx_lock(mux_lock);
     rx_head = rx_tail = tx_head = tx_tail = 0;
@@ -1045,7 +1053,12 @@ static IOReturn usbsvc_newUC(struct usbsvc *s, task_t task, void *sec, uint32_t 
     struct usbuc *u = usbuc_alloc(&usbuc_meta);
     if (!u)
         return kIOReturnNoMemory;
-    if (!usbuc_initWithTask(u, task, sec, type) || !IOService_attach(u, s) || !usbuc_start(u, s)) {
+    if (!usbuc_initWithTask(u, task, sec, type) || !IOService_attach(u, s)) {
+        os_release(u);
+        return kIOReturnError;
+    }
+    if (!usbuc_start(u, s)) {
+        IOService_detach(u, s);
         os_release(u);
         return kIOReturnError;
     }

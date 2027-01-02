@@ -44,7 +44,7 @@ extern kern_return_t IOConnectCallMethod(io_connect_t conn, uint32_t selector,
 #define TX_CHUNK  3840u /* 3840 + 36 <= USB_MUX_MAX_IO (4096) */
 
 struct mux_conn {
-    int used, fd, connecting, fin_rx, fin_tx;
+    int used, fd, connecting, fin_rx, fin_tx, need_ack;
     uint16_t sport, dport;
     uint32_t my_seq, peer_seq;
     uint8_t to_sock[TCP_WIN];
@@ -114,7 +114,7 @@ static int usb_send_frame(const struct usbmux_hdr *in, const void *payload, size
     h.version = g_mux_ver ? g_mux_ver : 2u;
     h.tx_seq = g_dev_tx_seq++;
     h.rx_seq = g_host_tx_seq;
-    unsigned base = h.version >= 2 ? 16u : 8u;
+    unsigned base = (h.protocol == USBMUX_PROTO_VERSION || h.version < 2) ? 8u : 16u;
     unsigned hlen = (h.protocol == USBMUX_PROTO_VERSION) ? base + 12u :
                     (h.protocol == USBMUX_PROTO_TCP) ? base + 20u : base;
     if (hlen + plen > sizeof(pkt))
@@ -191,7 +191,7 @@ static void handle_frame(const struct usbmux_hdr *h, const uint8_t *payload, siz
 
     if (h->protocol == USBMUX_PROTO_VERSION) {
         close_all_conns();
-        g_mux_ver = h->version;
+        g_mux_ver = (h->major >= 2u) ? 2u : 1u;
         g_dev_tx_seq = 0;
         struct usbmux_hdr reply;
         memset(&reply, 0, sizeof(reply));
@@ -199,7 +199,8 @@ static void handle_frame(const struct usbmux_hdr *h, const uint8_t *payload, siz
         reply.major = g_mux_ver;
         reply.minor = 0;
         (void)usb_send_frame(&reply, NULL, 0);
-        fprintf(stderr, "surnia_muxd: version %u handshake\n", g_mux_ver);
+        fprintf(stderr, "surnia_muxd: version %u handshake (host major=%u minor=%u)\n",
+                g_mux_ver, h->major, h->minor);
         return;
     }
 
@@ -261,14 +262,18 @@ static void handle_frame(const struct usbmux_hdr *h, const uint8_t *payload, siz
             memcpy(c->to_sock + c->to_sock_len, payload, plen);
             c->to_sock_len += plen;
             c->peer_seq += (uint32_t)plen;
-            if (c->to_sock_len <= TCP_WIN / 2)
+            if (c->to_sock_len <= TCP_WIN / 2) {
+                c->need_ack = 0;
                 send_tcp(c, USBMUX_ACK, NULL, 0);
+            } else {
+                c->need_ack = 1;
+            }
         } else if ((int32_t)(h->seq - c->peer_seq) < 0) {
             send_tcp(c, USBMUX_ACK, NULL, 0);
         }
     }
 
-    if ((h->flags & USBMUX_FIN) && !c->fin_rx) {
+    if ((h->flags & USBMUX_FIN) && !c->fin_rx && h->seq + (uint32_t)plen == c->peer_seq) {
         c->fin_rx = 1;
         c->peer_seq += 1u;
         if (c->to_sock_len == 0 && !c->connecting)
@@ -295,6 +300,8 @@ static void drain_usb(int *got_any)
         if (rc == 1)
             break;
         if (rc < 0 || h.length > sizeof(g_rxbuf)) {
+            fprintf(stderr, "surnia_muxd: bad hdr rc=%d proto=%u len=%u rxlen=%zu\n",
+                    rc, h.protocol, h.length, g_rxlen);
             g_rxlen = 0;
             break;
         }
@@ -392,6 +399,10 @@ int main(void)
                     if (rem)
                         memmove(c->to_sock, c->to_sock + s, rem);
                     c->to_sock_len = rem;
+                    if (c->need_ack && rem <= TCP_WIN / 2) {
+                        c->need_ack = 0;
+                        send_tcp(c, USBMUX_ACK, NULL, 0);
+                    }
                     if (rem == 0 && c->fin_rx)
                         shutdown(c->fd, SHUT_WR);
                 } else if (s < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {

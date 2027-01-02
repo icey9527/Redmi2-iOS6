@@ -11,10 +11,20 @@ const uint8_t usb_device_descriptor[18] = {
     LE16(USB_ID_VENDOR), LE16(USB_ID_PRODUCT),
     LE16(0x0001),       /* bcdDevice */
     1, 2, 3,            /* iManufacturer, iProduct, iSerial */
-    1,                  /* bNumConfigurations (the one is value 3) */
+    4,                  /* bNumConfigurations (MUST be > 1 or AppleLowerFilter.sys sets &RESTORE_MODE!) */
 };
 
-/* Config 3: interface 0 PTP (dumb: endpoints exist, requests stall),
+/* Config 1/2: minimal PTP-only (never selected when AppleMobileDeviceService runs). */
+static const uint8_t config_desc_ptp[] = {
+    9, 2, LE16(39), 1, 1, 4, 0xc0, 250,
+    9, 4, 0, 0, 3, 6, 1, 1, 0,
+    7, 5, USB_EP_PTP_OUT, 2, LE16(USB_BULK_MAX_PACKET), 0,
+    7, 5, USB_EP_PTP_IN, 2, LE16(USB_BULK_MAX_PACKET), 0,
+    7, 5, USB_EP_PTP_INTR, 3, LE16(64), 1,
+};
+_Static_assert(sizeof(config_desc_ptp) == 39, "config_desc_ptp");
+
+/* Config 3 (and 4): interface 0 PTP (dumb: endpoints exist, requests stall),
  * interface 1 usbmux. 9 + (9+3*7) + (9+2*7) = 62 bytes. */
 static const uint8_t config_desc[] = {
     9, 2, LE16(62), USB_NUM_INTERFACES, USB_CONFIG_VALUE, 4, 0xc0, 250,
@@ -30,12 +40,21 @@ static const uint8_t config_desc[] = {
 };
 _Static_assert(sizeof(config_desc) == 62, "config_desc");
 
+static uint16_t config_desc_idx(unsigned index, uint8_t *out, uint16_t cap)
+{
+    const uint8_t *src = (index < 2) ? config_desc_ptp : config_desc;
+    uint16_t total = (index < 2) ? (uint16_t)sizeof(config_desc_ptp) : (uint16_t)sizeof(config_desc);
+    uint16_t n = cap < total ? cap : total;
+    for (uint16_t i = 0; i < n; i++)
+        out[i] = src[i];
+    if (n > 5)
+        out[5] = (uint8_t)(index + 1u); /* bConfigurationValue = 1..4 */
+    return total;
+}
+
 uint16_t usb_config_descriptor(uint8_t *out, uint16_t cap)
 {
-    uint16_t n = cap < sizeof(config_desc) ? cap : (uint16_t)sizeof(config_desc);
-    for (uint16_t i = 0; i < n; i++)
-        out[i] = config_desc[i];
-    return (uint16_t)sizeof(config_desc);
+    return config_desc_idx(2u, out, cap);
 }
 
 static const char *const strings[] = {
@@ -114,6 +133,18 @@ enum usb_ep0_action usb_ep0_setup(struct usb_dev *d, const struct usb_setup *s,
     unsigned type = s->bm_request_type & 0x60u;   /* 0 standard */
     unsigned recip = s->bm_request_type & 0x1fu;  /* 0 dev, 1 if, 2 ep */
     int in = (s->bm_request_type & 0x80u) != 0;
+    if (type == 0x40u && recip == 0) {
+        /* AppleLowerFilter.sys preferred-configuration query (0xC0/0x45 -> 3) */
+        if (in && s->b_request == 0x45u && s->w_value == 0 && s->w_index == 0 && s->w_length >= 1) {
+            scratch[0] = USB_CONFIG_VALUE;
+            *len = 1;
+            return USB_EP0_DATA_IN;
+        }
+        /* Apple USB charging-current request (0x40/0x40, wLength=0): accept cleanly */
+        if (!in && s->b_request == 0x40u && s->w_length == 0)
+            return USB_EP0_STATUS;
+        return USB_EP0_STALL;
+    }
     if (type != 0)
         return USB_EP0_STALL;   /* class/vendor: PTP etc. not implemented */
 
@@ -127,8 +158,8 @@ enum usb_ep0_action usb_ep0_setup(struct usb_dev *d, const struct usb_setup *s,
             for (unsigned i = 0; i < sizeof(usb_device_descriptor); i++)
                 scratch[i] = usb_device_descriptor[i];
             total = sizeof(usb_device_descriptor);
-        } else if (kind == 2 && index == 0) {
-            total = usb_config_descriptor(scratch, sizeof(scratch));
+        } else if (kind == 2 && index < 4u) {
+            total = config_desc_idx(index, scratch, sizeof(scratch));
         } else if (kind == 3) {
             total = usb_string_descriptor(index, d->serial, scratch, sizeof(scratch));
             if (!total)
@@ -147,7 +178,7 @@ enum usb_ep0_action usb_ep0_setup(struct usb_dev *d, const struct usb_setup *s,
     case 9:                     /* SET_CONFIGURATION */
         if (in || recip != 0 || s->w_length)
             return USB_EP0_STALL;
-        if (s->w_value != 0 && s->w_value != USB_CONFIG_VALUE)
+        if (s->w_value > 4u)
             return USB_EP0_STALL;
         d->configuration = (uint8_t)s->w_value;
         d->halted = 0;
@@ -291,6 +322,16 @@ int usbmux_hdr_parse(const uint8_t *buf, unsigned len, unsigned version_hint,
     h->flags = 0;
     if (h->length < 8 || h->length > 0x100000u)
         return -1;
+    /* USBMUX_PROTO_VERSION is ALWAYS 20 bytes (8-byte base, no 0xfeedface magic) even in v2. */
+    if (h->protocol == USBMUX_PROTO_VERSION) {
+        if (len < 20u)
+            return 1;
+        h->version = 1u;
+        h->major = rd32be(buf + 8);
+        h->minor = rd32be(buf + 12);
+        h->hdr_len = 20u;
+        return h->length < h->hdr_len ? -1 : 0;
+    }
     unsigned version = version_hint;
     if (!version) {
         if (len < 12)
@@ -307,13 +348,7 @@ int usbmux_hdr_parse(const uint8_t *buf, unsigned len, unsigned version_hint,
         h->tx_seq = rd16be(buf + 12);
         h->rx_seq = rd16be(buf + 14);
     }
-    if (h->protocol == USBMUX_PROTO_VERSION) {
-        if (len < base + 12)
-            return 1;
-        h->major = rd32be(buf + base);
-        h->minor = rd32be(buf + base + 4);
-        h->hdr_len = base + 12;
-    } else if (h->protocol == USBMUX_PROTO_TCP) {
+    if (h->protocol == USBMUX_PROTO_TCP) {
         if (len < base + 20)
             return 1;
         const uint8_t *t = buf + base;
@@ -334,6 +369,14 @@ int usbmux_hdr_parse(const uint8_t *buf, unsigned len, unsigned version_hint,
 
 unsigned usbmux_hdr_build(uint8_t *buf, const struct usbmux_hdr *h)
 {
+    if (h->protocol == USBMUX_PROTO_VERSION) {
+        wr32be(buf, h->protocol);
+        wr32be(buf + 4, 20u);
+        wr32be(buf + 8, h->major);
+        wr32be(buf + 12, h->minor);
+        wr32be(buf + 16, 0);
+        return 20u;
+    }
     unsigned base = h->version >= 2 ? 16u : 8u;
     wr32be(buf, h->protocol);
     wr32be(buf + 4, h->length);
@@ -341,12 +384,6 @@ unsigned usbmux_hdr_build(uint8_t *buf, const struct usbmux_hdr *h)
         wr32be(buf + 8, USBMUX_MAGIC);
         wr16be(buf + 12, h->tx_seq);
         wr16be(buf + 14, h->rx_seq);
-    }
-    if (h->protocol == USBMUX_PROTO_VERSION) {
-        wr32be(buf + base, h->major);
-        wr32be(buf + base + 4, h->minor);
-        wr32be(buf + base + 8, 0);
-        return base + 12;
     }
     if (h->protocol == USBMUX_PROTO_TCP) {
         uint8_t *t = buf + base;

@@ -23,20 +23,15 @@
 #include "convert.h"
 
 #define CFSTR(s) ((CFStringRef)__builtin___CFStringMakeConstantString(s))
-static void h2isp_log_file(const char *msg)
+/* File logging is expensive per-line (fopen/fclose on flash): keep only key events. */
+#define LOG(...) syslog(LOG_WARNING, "h2isp: " __VA_ARGS__)
+static void log_key(const char *msg)
 {
     FILE *f = fopen("/private/var/surnia-h2isp.txt", "a");
-    if (!f)
-        return;
-    fprintf(f, "%s\n", msg);
+    if (!f) return;
+    fprintf(f, "h2isp: %s\n", msg);
     fclose(f);
 }
-#define LOG(fmt, ...) do { \
-    char _lb[256]; \
-    snprintf(_lb, sizeof _lb, "h2isp: " fmt, ##__VA_ARGS__); \
-    syslog(LOG_WARNING, "%s", _lb); \
-    h2isp_log_file(_lb); \
-} while (0)
 
 /* ---- iOS's private interfaces ---- */
 
@@ -103,13 +98,19 @@ extern kern_return_t IOConnectMapMemory(mach_port_t, uint32_t, task_port_t, vm_a
 
 #ifdef WT88047
 #define REAR_SENSOR_ID  0x8865
+#define FRONT_SENSOR_ID 0x2680
 #define REAR_WIDTH      1632
 #define REAR_HEIGHT     1224
-#define NUM_CAMS        1
+#define FRONT_WIDTH     800
+#define FRONT_HEIGHT    600
+#define NUM_CAMS        2
 #else
 #define REAR_SENSOR_ID  0x5e20
+#define FRONT_SENSOR_ID 0x2280
 #define REAR_WIDTH      1280
 #define REAR_HEIGHT     960
+#define FRONT_WIDTH     640
+#define FRONT_HEIGHT    480
 #define NUM_CAMS        2
 #endif
 
@@ -128,7 +129,8 @@ struct stream {
     volatile int run, stills;
     CFTypeRef queue, still_queue, format, pool;
     CFArrayRef formats;
-    double max_rate, min_rate, pts_offset;
+    double max_rate, min_rate, pts_offset, torch_level;
+    int flash_mode;
     int64_t last_still;
 };
 
@@ -189,7 +191,7 @@ static CFDictionaryRef metadata(const struct stream *s, const struct tone *t)
     CFDictionarySetValue(m, kFigCaptureStreamMetadata_AELimitsReached, kCFBooleanFalse);
     put(m, kFigCaptureStreamMetadata_ExposureTime, num(lines / CAM_LINES_PER_S));
     put(m, kFigCaptureStreamMetadata_AGC, num(gain * 256));
-    put(m, kFigCaptureStreamMetadata_SensorID, num(s->cam == CAM_REAR ? REAR_SENSOR_ID : 0x2280));
+    put(m, kFigCaptureStreamMetadata_SensorID, num(s->cam == CAM_REAR ? REAR_SENSOR_ID : FRONT_SENSOR_ID));
     return m;
 }
 
@@ -264,7 +266,13 @@ static void *stream_thread(void *arg)
     if (!kr && ((int)o[0] != s->w || (int)o[1] != s->h))
         kr = KERN_FAILURE;
     struct focus focus = { 0 };
-    if (!kr && s->cam == CAM_REAR)
+    if (!kr && (
+#ifdef WT88047
+        1
+#else
+        s->cam == CAM_REAR
+#endif
+    ))
         tone_start(tone, 0);
     while (!kr && s->run) {
         in[0] = seq;
@@ -290,14 +298,24 @@ static void *stream_thread(void *arg)
         uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(image, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(image, 1);
         unsigned ys = (unsigned)CVPixelBufferGetBytesPerRowOfPlane(image, 0), us = (unsigned)CVPixelBufferGetBytesPerRowOfPlane(image, 1);
         int still = s->stills > 0;
+#ifdef WT88047
+        rear_picture(tone, raw, line, (unsigned)s->w, (unsigned)s->h, y, ys, uv, us);
+#else
         if (s->cam == CAM_FRONT)
             front_picture(raw, y, ys, uv, us, still);
         else
             rear_picture(tone, raw, line, (unsigned)s->w, (unsigned)s->h, y, ys, uv, us);
+#endif
         unsigned bright = got < 100 ? brightness(y, ys, (unsigned)s->w, (unsigned)s->h) : 0;
         CVPixelBufferUnlockBaseAddress(image, 0);
         struct expo e;
-        if (s->cam == CAM_REAR && tone_next(tone, &e)) {
+        if ((
+#ifdef WT88047
+            1
+#else
+            s->cam == CAM_REAR
+#endif
+        ) && tone_next(tone, &e)) {
             in[0] = e.lines;
             in[1] = e.gain;
             in[2] = e.frame;
@@ -305,11 +323,16 @@ static void *stream_thread(void *arg)
             IOConnectCallScalarMethod(c, CAM_EXPOSE, in, 3, NULL, &n);
         }
         uint32_t pos;
-        if (s->cam == CAM_REAR && motor &&
+        static unsigned hold_skip;
+        int want_sharp = (s->cam == CAM_REAR && motor && focus.wait == 0 &&
+                          (focus.state != F_HOLD || (++hold_skip % 5u) == 0));
+        if (want_sharp &&
             focus_next(&focus, rear_sharpness(raw, line, (unsigned)s->w, (unsigned)s->h, tone->mean), tone->steady > 0, &pos)) {
             in[0] = pos;
             n = 0;
             motor = !IOConnectCallScalarMethod(c, CAM_FOCUS, in, 1, NULL, &n);
+        } else if (s->cam == CAM_REAR && motor && focus.wait > 0) {
+            focus.wait--;
         }
         if (focus.state != F_HOLD) {
             focusing = 1;
@@ -322,14 +345,19 @@ static void *stream_thread(void *arg)
         int rc = deliver(s, image, when, tone, still, &late);
         photo_tick();
         CFRelease(image);
-        if (++got == 1 || got == 30 || got == 100 || rc)
-            LOG("camera %d: picture %u (seq %u) %u ms, bright %u/255, late %u: %d (wr=%u wb=%u m=%u/%u/%u/%u)",
+        if (++got == 1 || got == 30 || got == 100 || rc) {
+            char kb[192];
+            snprintf(kb, sizeof kb, "cam%d pic%u (seq%u) %ums bright=%u/255 late=%u rc=%d wr=%u wb=%u m=%u/%u/%u/%u",
                 s->cam, got, (unsigned)seq, (unsigned)((mach_absolute_time() - t0) / 19200),
                 bright, late, rc, (unsigned)tone->wr, (unsigned)tone->wb,
                 tone->n ? (unsigned)(tone->sum[0] / tone->n) : 0u,
                 tone->n ? (unsigned)(tone->sum[1] / tone->n) : 0u,
                 tone->n ? (unsigned)(tone->sum[2] / tone->n) : 0u,
                 tone->n ? (unsigned)(tone->sum[3] / tone->n) : 0u);
+            LOG("%s", kb);
+            if (got <= 30 || rc)
+                log_key(kb);
+        }
     }
     if (c) {
         n = 0;
@@ -516,11 +544,15 @@ static OSStatus stream_copy(CMBaseObjectRef obj, CFStringRef key, CFAllocatorRef
         v = stream_supported();
     else if (IS(kFigCaptureStreamProperty_ModuleInfo)) {
         CFMutableDictionaryRef m = dict();
-        put(m, kFigCapturePropertyValue_SensorID, num(s->cam == CAM_REAR ? REAR_SENSOR_ID : 0x2280));
+        put(m, kFigCapturePropertyValue_SensorID, num(s->cam == CAM_REAR ? REAR_SENSOR_ID : FRONT_SENSOR_ID));
         put(m, kFigCapturePropertyValue_ModuleIntegratorInfo, num(0));
         v = m;
     } else if (IS(kFigCaptureStreamProperty_AdditionalPTSOffset)) {
         v = num(0);
+    } else if (IS(kFigCaptureStreamProperty_FlashMode)) {
+        v = num(s->flash_mode);
+    } else if (IS(kFigCaptureStreamProperty_TorchLevel)) {
+        v = num(s->torch_level);
     } else if ((v = colours(key))) {
         CFRetain(v);
     } else {
@@ -539,33 +571,62 @@ static double value(CFTypeRef v, double other)
     return d;
 }
 
-/* Torch/flash: Celestial's exact property name is not in cf.h, so match by
- * name and log what arrived (the device log then pins the real key down).
- * A truthy Torch value lights the torch, a truthy Flash value fires one
- * capped pulse, falsy turns the LED off. Rear camera only. Returns 1 if
- * the key was a flash/torch key. */
+static void cam_flash_cmd(int cam, uint64_t mode, uint64_t ms)
+{
+    if (cam != CAM_REAR)
+        return;
+    mach_port_t c = cam_open();
+    if (!c)
+        return;
+    uint64_t in[2] = { mode, ms }, out = 0;
+    uint32_t n = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(c, CAM_FLASH, in, 2, &out, &n);
+    IOServiceClose(c);
+    char kb[96];
+    snprintf(kb, sizeof kb, "cam%d CAM_FLASH mode=%llu ms=%llu -> %#x", cam, mode, ms, kr);
+    LOG("%s", kb);
+    log_key(kb);
+}
+
+static int parse_flash_mode(CFTypeRef v)
+{
+    if (!v)
+        return 0;
+    if (CFGetTypeID(v) == CFNumberGetTypeID())
+        return (int)value(v, 0);
+    if (v == kCFBooleanTrue)
+        return 1;
+    if (v == kCFBooleanFalse)
+        return 0;
+    if (CFGetTypeID(v) == CFStringGetTypeID()) {
+        char b[48] = "";
+        if (CFStringGetCString((CFStringRef)v, b, sizeof b, kCFStringEncodingUTF8)) {
+            if (strstr(b, "ForceFlashOn") || strstr(b, "On"))
+                return 1;
+            if (strstr(b, "Auto"))
+                return 2;
+        }
+    }
+    return 0;
+}
+
 static int flash_property(struct stream *s, CFStringRef key, CFTypeRef v)
 {
-    char b[100] = "?";
-    if (!CFStringGetCString(key, b, sizeof b, kCFStringEncodingUTF8))
-        return 0;
-    int torch = strstr(b, "Torch") != NULL, flash = strstr(b, "Flash") != NULL;
-    if (!torch && !flash)
-        return 0;
-    double d = value(v, 0);
-    int on = d != 0 || v == kCFBooleanTrue;
-    LOG("camera %d: %s = %g -> %s", s->cam, b, d, on ? (torch ? "torch" : "flash pulse") : "off");
-    if (s->cam != CAM_REAR)
+    if (CFEqual(key, kFigCaptureStreamProperty_TorchLevel)) {
+        double lvl = value(v, v == kCFBooleanTrue ? 1.0 : 0.0);
+        s->torch_level = lvl > 0.0 ? lvl : 0.0;
+        cam_flash_cmd(s->cam, s->torch_level > 0.0 ? 1u : 0u, 0u);
         return 1;
-    mach_port_t c = cam_open();
-    if (c) {
-        uint64_t in[2] = { on ? (torch ? 1u : 2u) : 0u, 200u };
-        uint32_t n = 1;
-        LOG("camera %d: CAM_FLASH %llu -> %#x", s->cam, in[0],
-            IOConnectCallScalarMethod(c, CAM_FLASH, in, 2, NULL, &n));
-        IOServiceClose(c);
     }
-    return 1;
+    if (CFEqual(key, kFigCaptureStreamProperty_FlashMode)) {
+        s->flash_mode = parse_flash_mode(v);
+        char kb[96];
+        snprintf(kb, sizeof kb, "cam%d FlashMode=%d (deferred to shutter)", s->cam, s->flash_mode);
+        LOG("%s", kb);
+        log_key(kb);
+        return 1;
+    }
+    return 0;
 }
 
 static OSStatus stream_set(CMBaseObjectRef obj, CFStringRef key, CFTypeRef v)
@@ -579,6 +640,8 @@ static OSStatus stream_set(CMBaseObjectRef obj, CFStringRef key, CFTypeRef v)
         if (!s->running)
             return ERR_START;
         LOG("camera %d: still picture asked for", s->cam);
+        if (s->cam == CAM_REAR && s->flash_mode != 0)
+            cam_flash_cmd(s->cam, 2u, 200u);
         __sync_fetch_and_add(&s->stills, 1);
     } else if (IS(kFigCaptureStreamProperty_FormatIndex)) {
         return value(v, 0) == 0 ? 0 : ERR_PARAM;
@@ -902,8 +965,8 @@ static CMBaseObjectRef stream_new(int cam)
     memset(s, 0, sizeof *s);
     s->self = obj;
     s->cam = cam;
-    s->w = cam == CAM_FRONT ? 640 : REAR_WIDTH;
-    s->h = cam == CAM_FRONT ? 480 : REAR_HEIGHT;
+    s->w = cam == CAM_FRONT ? FRONT_WIDTH : REAR_WIDTH;
+    s->h = cam == CAM_FRONT ? FRONT_HEIGHT : REAR_HEIGHT;
     s->max_rate = 30;
     s->min_rate = 15;
     pthread_mutex_init(&s->lock, NULL);
@@ -939,7 +1002,7 @@ OSStatus H2ISPCaptureDeviceCreate(CFAllocatorRef alloc, uint32_t zero, CMBaseObj
         return ERR_NOTFOUND;
     CFMutableArrayRef list = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
     for (int cam = 0; cam < NUM_CAMS; cam++) {
-        CMBaseObjectRef s = o[cam] == (cam == CAM_REAR ? REAR_SENSOR_ID : 0x2280) ? stream_new(cam) : NULL;
+        CMBaseObjectRef s = o[cam] == (cam == CAM_REAR ? REAR_SENSOR_ID : FRONT_SENSOR_ID) ? stream_new(cam) : NULL;
         if (s) {
             CFArrayAppendValue(list, s);
             CFRelease(s);

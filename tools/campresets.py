@@ -20,7 +20,7 @@ setupVideoScalerForPreview, run of 2026-12-23); the plug-in mirrors instead.
 import plistlib
 import sys
 
-SIZE = {1: (1632, 1224)}                    # by position: back only (WT88047)
+SIZE = {1: (1632, 1224), 2: (800, 600)}    # back OV8865 + front OV2680 (WT88047)
 KEEP = ("Common", "Photo", "High", "Medium", "Low", "640x480", "352x288")
 FORMAT = "420f"
 
@@ -28,7 +28,6 @@ FORMAT = "420f"
 def main():
     with open(sys.argv[1], "rb") as f:
         d = plistlib.load(f)
-    d["AVCaptureDevices"] = [dev for dev in d["AVCaptureDevices"] if dev.get("position") != 2]
     for dev in d["AVCaptureDevices"]:
         size = SIZE.get(dev.get("position"))
         if not size:
@@ -37,10 +36,18 @@ def main():
         for k in list(dev):
             if k.startswith("AVCaptureSessionPreset") and k[len("AVCaptureSessionPreset"):] not in KEEP:
                 del dev[k]
-        for k in ("flashModes", "torchModes", "focusModes", "hasFlash", "hasTorch", "hdrSupported", "stabilizationSupported",
+        for k in ("focusModes", "hdrSupported", "stabilizationSupported",
                   "rawCaptureSupported", "faceDetectionSupported",
                   "FocusPointOfInterestWindowSize", "FocusCenterWindowSize"):
             dev.pop(k, None)
+        if dev.get("position") == 1:
+            dev["hasFlash"] = True
+            dev["hasTorch"] = True
+            dev["flashModes"] = [0, 1, 2]
+            dev["torchModes"] = [0, 1]
+        else:
+            for k in ("flashModes", "torchModes", "hasFlash", "hasTorch"):
+                dev.pop(k, None)
         dev["exposurePointOfInterestSupported"] = True
         dev["exposureModes"] = [2]          # by itself, all the time
         dev["whiteBalanceModes"] = [2]
