@@ -323,8 +323,13 @@ static void *stream_thread(void *arg)
         photo_tick();
         CFRelease(image);
         if (++got == 1 || got == 30 || got == 100 || rc)
-            LOG("camera %d: picture %u (number %u from the camera) after %u ms, brightness %u of 255, %u not taken: %d", s->cam,
-                got, (unsigned)seq, (unsigned)((mach_absolute_time() - t0) / 19200), bright, late, rc);
+            LOG("camera %d: picture %u (seq %u) %u ms, bright %u/255, late %u: %d (wr=%u wb=%u m=%u/%u/%u/%u)",
+                s->cam, got, (unsigned)seq, (unsigned)((mach_absolute_time() - t0) / 19200),
+                bright, late, rc, (unsigned)tone->wr, (unsigned)tone->wb,
+                tone->n ? (unsigned)(tone->sum[0] / tone->n) : 0u,
+                tone->n ? (unsigned)(tone->sum[1] / tone->n) : 0u,
+                tone->n ? (unsigned)(tone->sum[2] / tone->n) : 0u,
+                tone->n ? (unsigned)(tone->sum[3] / tone->n) : 0u);
     }
     if (c) {
         n = 0;

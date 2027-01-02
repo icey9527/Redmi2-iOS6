@@ -4,11 +4,13 @@
 #include <math.h>
 #include <string.h>
 
-#define BLACK 64u
 #ifdef WT88047
+/* OV8865 BLC (0x4001/0x4020..0x402f) leaves ~0x04 in [9:2] (~16 in 10-bit). */
+#define BLACK 16u
 /* The 2 x 2 pattern: blue, green / green, red (BGGR). */
 enum { P_B, P_GB, P_GR, P_R };
 #else
+#define BLACK 64u
 /* The 2 x 2 pattern: green, red / blue, green (GRBG). */
 enum { P_GR, P_R, P_B, P_GB };
 #endif
