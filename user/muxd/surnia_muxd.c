@@ -57,10 +57,8 @@ static void mlog(const char *fmt, ...)
     if (n >= (int)sizeof(buf))
         n = (int)sizeof(buf) - 1;
     (void)write(2, buf, (size_t)n);
-    if (g_logfd >= 0) {
+    if (g_logfd >= 0)
         (void)write(g_logfd, buf, (size_t)n);
-        (void)fsync(g_logfd);
-    }
 }
 
 struct mux_conn {
@@ -444,9 +442,12 @@ int main(void)
             if (c->to_sock_len > 0) {
                 int s = ktcp_write_slot(c->slot, c->to_sock, c->to_sock_len);
                 if (s > 0) {
-                    if (c->dport == USBMUX_LOCKDOWN_PORT)
+                    static unsigned tx_logs;
+                    if (c->dport == USBMUX_LOCKDOWN_PORT && tx_logs < 12) {
+                        tx_logs++;
                         mlog("surnia_muxd: send %u len=%zu rc=%d\n",
                              (unsigned)c->dport, c->to_sock_len, s);
+                    }
                     size_t rem = c->to_sock_len - (size_t)s;
                     if (rem)
                         memmove(c->to_sock, c->to_sock + s, rem);
@@ -469,8 +470,11 @@ int main(void)
                 uint8_t buf[TX_CHUNK];
                 int r = ktcp_read_slot(c->slot, buf, sizeof(buf));
                 if (r > 0) {
-                    if (c->dport == USBMUX_LOCKDOWN_PORT)
+                    static unsigned rx_logs;
+                    if (c->dport == USBMUX_LOCKDOWN_PORT && rx_logs < 12) {
+                        rx_logs++;
                         mlog("surnia_muxd: recv %u rc=%d\n", (unsigned)c->dport, r);
+                    }
                     send_tcp(c, USBMUX_ACK, buf, (size_t)r);
                     did_work = 1;
                 } else if (r < 0) {
