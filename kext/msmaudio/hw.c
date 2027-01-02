@@ -491,7 +491,7 @@ enum { RTC_VT_CPF_CSTR = 121 };
 struct wt_rtc {
     union { vfn *vptr; uint8_t base[SIZEOF_IOSERVICE]; };
 };
-static int32_t rtc_offset;
+static int32_t rtc_offset = 1798848000; /* 2027-01-02 UTC floor for lockdownd TLS */
 static int rtc_raw(uint32_t *out)
 {
     uint32_t prev = 0;
@@ -524,12 +524,8 @@ static IOReturn wt_rtc_call(void *self, const char *name, uint32_t wait, void *p
         return kIOReturnError;
     if (is_set)
         rtc_offset = (int32_t)(*(uint32_t *)p1 - n);
-    else {
-        uint32_t t = n + (uint32_t)rtc_offset;
-        if (t < 1700000000u)
-            t += 1798848000u; /* 2027-01-02 UTC floor for lockdownd TLS cert validity */
-        *(uint32_t *)p1 = t;
-    }
+    else
+        *(uint32_t *)p1 = n + (uint32_t)rtc_offset;
     return kIOReturnSuccess;
 }
 static struct { vfn *vptr; uint32_t fields[5]; } wt_rtc_meta;
