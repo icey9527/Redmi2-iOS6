@@ -292,6 +292,9 @@ static void handle_frame(const struct usbmux_hdr *h, const uint8_t *payload, siz
             }
         } else if ((int32_t)(h->seq - c->peer_seq) < 0) {
             send_tcp(c, USBMUX_ACK, NULL, 0);
+        } else {
+            mlog("surnia_muxd: seq mis got=%u want=%u plen=%zu\n",
+                 h->seq, c->peer_seq, plen);
         }
     }
 
@@ -414,7 +417,9 @@ int main(void)
             if ((re & POLLOUT) && c->connecting) {
                 int err = 0;
                 socklen_t el = sizeof(err);
-                if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &el) < 0 || err != 0) {
+                int gr = getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &el);
+                mlog("surnia_muxd: conn %u so_err gr=%d e=%d\n", (unsigned)c->dport, gr, err);
+                if (gr < 0 || err != 0) {
                     send_tcp(c, USBMUX_RST, NULL, 0);
                     conn_close(c);
                     continue;
@@ -425,6 +430,8 @@ int main(void)
 
             if ((re & POLLOUT) && c->to_sock_len > 0 && !c->connecting) {
                 ssize_t s = send(c->fd, c->to_sock, c->to_sock_len, 0);
+                mlog("surnia_muxd: send %u len=%zu rc=%d e=%d\n",
+                     (unsigned)c->dport, c->to_sock_len, (int)s, s < 0 ? errno : 0);
                 if (s > 0) {
                     size_t rem = c->to_sock_len - (size_t)s;
                     if (rem)
@@ -446,6 +453,8 @@ int main(void)
             if ((re & POLLIN) && !c->fin_tx && !c->connecting) {
                 uint8_t buf[TX_CHUNK];
                 ssize_t r = recv(c->fd, buf, sizeof(buf), 0);
+                mlog("surnia_muxd: recv %u rc=%d e=%d\n",
+                     (unsigned)c->dport, (int)r, r < 0 ? errno : 0);
                 if (r > 0) {
                     send_tcp(c, USBMUX_ACK, buf, (size_t)r);
                 } else if (r == 0) {
