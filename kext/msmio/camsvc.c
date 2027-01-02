@@ -110,9 +110,26 @@ static void frame_loop(void *arg, int wait_result)
                     if (v > 70u) gt70++;
                     sum += v;
                 }
-                IOLog("msmcam: frame %u done=%u px=%02x%02x%02x%02x %02x%02x%02x%02x min=%u max=%u avg=%u gt70=%u\n",
+                /* Center 50% 2x2 Bayer quad averages (even/odd row x col). */
+                uint32_t q[4] = { 0, 0, 0, 0 }, qn = 0, mmn = 255, mmx = 0;
+                uint32_t w4 = (cs.line / 5u) & ~3u;
+                for (uint32_t y = (cs.rows / 4u) & ~1u; y + 1u < cs.rows * 3u / 4u; y += 16u) {
+                    const uint8_t *r0 = px + y * cs.line, *r1 = r0 + cs.line;
+                    for (uint32_t x = (w4 / 4u) & ~3u; x + 4u < w4 * 3u / 4u; x += 28u) {
+                        uint32_t o = (x / 4u) * 5u;
+                        uint8_t v0 = r0[o], v1 = r0[o + 1], v2 = r1[o], v3 = r1[o + 1];
+                        q[0] += v0; q[1] += v1; q[2] += v2; q[3] += v3; qn++;
+                        if (v0 < mmn) mmn = v0;
+                        if (v1 < mmn) mmn = v1;
+                        if (v0 > mmx) mmx = v0;
+                        if (v1 > mmx) mmx = v1;
+                    }
+                }
+                if (!qn) qn = 1;
+                IOLog("msmcam: frame %u done=%u px=%02x%02x%02x%02x %02x%02x%02x%02x min=%u max=%u avg=%u gt70=%u mid=%u..%u q=%u/%u/%u/%u\n",
                       cs.seq, done, px[0], px[1], px[2], px[3], px[4], px[5], px[6], px[7],
-                      mn, mx, sum / 64u, gt70);
+                      mn, mx, sum / 64u, gt70, mmn, mmx,
+                      q[0] / qn, q[1] / qn, q[2] / qn, q[3] / qn);
             }
         }
         first = 0;

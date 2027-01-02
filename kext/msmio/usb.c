@@ -931,6 +931,231 @@ void usb_start(void)
           force_mode ? " (forced)" : "", force_fs ? " (force FS)" : "");
 }
 
+/* ---- Kernel-thread TCP loopback relay (pid 0 for lockdownd peer_is_kernel) ---- */
+
+int sock_socket(int domain, int type, int proto, void *upcall, void *cookie, void **so);
+int sock_ioctl(void *so, uint32_t cmd, void *arg);
+int sock_connect(void *so, const void *to, int flags);
+int sock_send(void *so, const void *msg, int flags, uint32_t *sent);
+int sock_receive(void *so, void *msg, int flags, uint32_t *got);
+int sock_shutdown(void *so, int how);
+int sock_isconnected(void *so);
+void sock_close(void *so);
+
+#define KTCP_MAX     8u
+#define KTCP_RING    8192u
+#define KTCP_MASK    (KTCP_RING - 1u)
+#define KTCP_FIONBIO 0x8004667eu
+#define KTCP_DONTWAIT 0x80
+
+enum { KTCP_FREE = 0, KTCP_OPENING = 1, KTCP_OPEN = 2, KTCP_CLOSING = 3 };
+
+struct ktcp_slot {
+    uint8_t state, user_owned, want_close, want_fin;
+    uint8_t sent_fin, eof, err, _pad;
+    uint16_t dport;
+    uint16_t open_ticks;
+    void *so;
+    uint32_t tx_h, tx_t, rx_h, rx_t;
+    uint8_t tx[KTCP_RING];
+    uint8_t rx[KTCP_RING];
+};
+
+struct ktcp_ctx {
+    struct ktcp_slot s[KTCP_MAX];
+    uint8_t tmp[2048];
+};
+
+static struct ktcp_ctx *ktcp;
+static void *ktcp_lock;
+static uint32_t ktcp_logs;
+
+static uint32_t ktcp_avail(uint32_t h, uint32_t t) { return (h - t) & KTCP_MASK; }
+static uint32_t ktcp_free(uint32_t h, uint32_t t) { return (KTCP_RING - 1u) - ktcp_avail(h, t); }
+
+static void ktcp_thread(void *arg, int wait_result)
+{
+    (void)arg; (void)wait_result;
+    IOLog("msmusb: ktcp relay thread up (pid 0)\n");
+    for (;;) {
+        int busy = 0;
+        for (uint32_t i = 0; i < KTCP_MAX; i++) {
+            lck_mtx_lock(ktcp_lock);
+            struct ktcp_slot *s = &ktcp->s[i];
+            uint8_t st = s->state;
+            uint8_t wclose = s->want_close;
+            uint16_t dport = s->dport;
+            void *so = s->so;
+            lck_mtx_unlock(ktcp_lock);
+
+            if (st == KTCP_FREE)
+                continue;
+
+            if (wclose) {
+                if (so)
+                    sock_close(so);
+                lck_mtx_lock(ktcp_lock);
+                bzero(s, sizeof(*s));
+                lck_mtx_unlock(ktcp_lock);
+                busy = 1;
+                continue;
+            }
+
+            if (st == KTCP_OPENING) {
+                if (!so) {
+                    int rc = sock_socket(2, 1, 0, 0, 0, &so);
+                    if (rc || !so) {
+                        IOLog("msmusb: ktcp[%u] socket(%u) rc=%d\n", i, (unsigned)dport, rc);
+                        lck_mtx_lock(ktcp_lock);
+                        s->err = 1; s->state = KTCP_OPEN;
+                        lck_mtx_unlock(ktcp_lock);
+                        continue;
+                    }
+                    int one = 1;
+                    sock_ioctl(so, KTCP_FIONBIO, &one);
+                    struct { uint8_t len, fam; uint16_t port; uint32_t addr; uint8_t z[8]; } sa;
+                    bzero(&sa, sizeof(sa));
+                    sa.len = 16;
+                    sa.fam = 2;
+                    sa.port = (uint16_t)((dport >> 8) | (dport << 8));
+                    sa.addr = 0x0100007fu; /* 127.0.0.1 */
+                    rc = sock_connect(so, &sa, 0);
+                    lck_mtx_lock(ktcp_lock);
+                    s->so = so;
+                    s->open_ticks = 0;
+                    if (rc == 0) {
+                        s->state = KTCP_OPEN;
+                        if (ktcp_logs < 16) { ktcp_logs++; IOLog("msmusb: ktcp[%u] connect %u OK (imm)\n", i, (unsigned)dport); }
+                    } else if (rc != 36 && rc != 35) {
+                        s->err = 1; s->state = KTCP_OPEN;
+                        if (ktcp_logs < 16) { ktcp_logs++; IOLog("msmusb: ktcp[%u] connect %u rc=%d\n", i, (unsigned)dport, rc); }
+                    }
+                    lck_mtx_unlock(ktcp_lock);
+                    busy = 1;
+                } else {
+                    int conn = sock_isconnected(so);
+                    lck_mtx_lock(ktcp_lock);
+                    if (conn) {
+                        s->state = KTCP_OPEN;
+                        if (ktcp_logs < 16) { ktcp_logs++; IOLog("msmusb: ktcp[%u] connect %u OK\n", i, (unsigned)dport); }
+                    } else if (++s->open_ticks > 1500u) {
+                        s->err = 1; s->state = KTCP_OPEN;
+                        if (ktcp_logs < 16) { ktcp_logs++; IOLog("msmusb: ktcp[%u] connect %u timeout\n", i, (unsigned)dport); }
+                    }
+                    lck_mtx_unlock(ktcp_lock);
+                    if (conn) busy = 1;
+                }
+                continue;
+            }
+
+            if (st == KTCP_OPEN && so) {
+                /* 1. TX ring -> socket */
+                uint32_t tn = 0, wfin = 0;
+                lck_mtx_lock(ktcp_lock);
+                uint32_t avail = ktcp_avail(s->tx_h, s->tx_t);
+                if (avail > 0 && !s->sent_fin && !s->err) {
+                    tn = avail > sizeof(ktcp->tmp) ? sizeof(ktcp->tmp) : avail;
+                    for (uint32_t k = 0; k < tn; k++)
+                        ktcp->tmp[k] = s->tx[(s->tx_t + k) & KTCP_MASK];
+                } else if (s->want_fin && avail == 0 && !s->sent_fin && !s->err) {
+                    wfin = 1;
+                }
+                lck_mtx_unlock(ktcp_lock);
+
+                if (tn > 0) {
+                    uint32_t iov[2] = { (uint32_t)(uintptr_t)ktcp->tmp, tn };
+                    uint32_t msg[7] = { 0, 0, (uint32_t)(uintptr_t)iov, 1, 0, 0, 0 };
+                    uint32_t sent = 0;
+                    int rc = sock_send(so, msg, KTCP_DONTWAIT, &sent);
+                    if (ktcp_logs < 16) { ktcp_logs++; IOLog("msmusb: ktcp[%u] send %u rc=%d sent=%u\n", i, tn, rc, sent); }
+                    lck_mtx_lock(ktcp_lock);
+                    if (rc == 0 || rc == 35 || rc == 4) {
+                        s->tx_t = (s->tx_t + sent) & KTCP_MASK;
+                        if (sent > 0) busy = 1;
+                    } else {
+                        s->err = 1;
+                    }
+                    lck_mtx_unlock(ktcp_lock);
+                } else if (wfin) {
+                    sock_shutdown(so, 1);
+                    lck_mtx_lock(ktcp_lock);
+                    s->sent_fin = 1;
+                    lck_mtx_unlock(ktcp_lock);
+                    busy = 1;
+                }
+
+                /* 2. socket -> RX ring */
+                lck_mtx_lock(ktcp_lock);
+                uint32_t sp = (!s->eof && !s->err) ? ktcp_free(s->rx_h, s->rx_t) : 0;
+                lck_mtx_unlock(ktcp_lock);
+                if (sp > 0) {
+                    uint32_t want = sp > sizeof(ktcp->tmp) ? sizeof(ktcp->tmp) : sp;
+                    uint32_t iov[2] = { (uint32_t)(uintptr_t)ktcp->tmp, want };
+                    uint32_t msg[7] = { 0, 0, (uint32_t)(uintptr_t)iov, 1, 0, 0, 0 };
+                    uint32_t got = 0;
+                    int rc = sock_receive(so, msg, KTCP_DONTWAIT, &got);
+                    if (rc == 0) {
+                        if (got > 0) {
+                            if (ktcp_logs < 16) { ktcp_logs++; IOLog("msmusb: ktcp[%u] recv %u B\n", i, got); }
+                            lck_mtx_lock(ktcp_lock);
+                            for (uint32_t k = 0; k < got; k++)
+                                s->rx[(s->rx_h + k) & KTCP_MASK] = ktcp->tmp[k];
+                            s->rx_h = (s->rx_h + got) & KTCP_MASK;
+                            lck_mtx_unlock(ktcp_lock);
+                            busy = 1;
+                        } else {
+                            if (ktcp_logs < 16) { ktcp_logs++; IOLog("msmusb: ktcp[%u] recv EOF\n", i); }
+                            lck_mtx_lock(ktcp_lock);
+                            s->eof = 1;
+                            lck_mtx_unlock(ktcp_lock);
+                            busy = 1;
+                        }
+                    } else if (rc != 35 && rc != 4) {
+                        if (ktcp_logs < 16) { ktcp_logs++; IOLog("msmusb: ktcp[%u] recv rc=%d\n", i, rc); }
+                        lck_mtx_lock(ktcp_lock);
+                        s->err = 1;
+                        lck_mtx_unlock(ktcp_lock);
+                    }
+                }
+            }
+        }
+        IOSleep(busy ? 1 : 2);
+    }
+}
+
+static void ktcp_init(void)
+{
+    if (ktcp)
+        return;
+    ktcp_lock = IOLockAlloc();
+    ktcp = OSObject_new(sizeof(*ktcp));
+    if (!ktcp_lock || !ktcp) {
+        IOLog("msmusb: ktcp alloc failed\n");
+        ktcp = 0;
+        return;
+    }
+    bzero(ktcp, sizeof(*ktcp));
+    void *th;
+    if (kernel_thread_start(ktcp_thread, 0, &th)) {
+        IOLog("msmusb: ktcp thread failed\n");
+        return;
+    }
+    thread_deallocate(th);
+}
+
+static void ktcp_close_all(void)
+{
+    if (!ktcp || !ktcp_lock)
+        return;
+    lck_mtx_lock(ktcp_lock);
+    for (uint32_t i = 0; i < KTCP_MAX; i++)
+        if (ktcp->s[i].state != KTCP_FREE) {
+            ktcp->s[i].user_owned = 0;
+            ktcp->s[i].want_close = 1;
+        }
+    lck_mtx_unlock(ktcp_lock);
+}
+
 /* ---- MSMUSB IOService + MSMUSBUserClient (for surnia_muxd) ---- */
 
 struct usb_ext_args {
@@ -1019,6 +1244,108 @@ static IOReturn usbuc_extMethod(struct usbuc *u, uint32_t sel, struct usb_ext_ar
         }
         return kIOReturnSuccess;
     }
+    if (!ktcp || !ktcp_lock)
+        return kIOReturnNotReady;
+    if (sel == USB_MUX_TCP_OPEN) {
+        if (!a->scalar_in || a->scalar_in_count < 1 || !a->scalar_out || a->scalar_out_count < 1)
+            return kIOReturnBadArgument;
+        uint16_t dport = (uint16_t)a->scalar_in[0];
+        uint32_t slot = 0xffffffffu;
+        lck_mtx_lock(ktcp_lock);
+        for (uint32_t i = 0; i < KTCP_MAX; i++) {
+            if (ktcp->s[i].state == KTCP_FREE) {
+                bzero(&ktcp->s[i], sizeof(ktcp->s[i]));
+                ktcp->s[i].state = KTCP_OPENING;
+                ktcp->s[i].user_owned = 1;
+                ktcp->s[i].dport = dport;
+                slot = i;
+                break;
+            }
+        }
+        lck_mtx_unlock(ktcp_lock);
+        a->scalar_out[0] = slot;
+        a->scalar_out_count = 1;
+        return kIOReturnSuccess;
+    }
+    if (!a->scalar_in || a->scalar_in_count < 1 || a->scalar_in[0] >= KTCP_MAX)
+        return kIOReturnBadArgument;
+    uint32_t idx = (uint32_t)a->scalar_in[0];
+    if (sel == USB_MUX_TCP_STATE) {
+        if (!a->scalar_out || a->scalar_out_count < 1)
+            return kIOReturnBadArgument;
+        uint32_t st = 3u;
+        lck_mtx_lock(ktcp_lock);
+        struct ktcp_slot *s = &ktcp->s[idx];
+        if (s->user_owned && !s->want_close) {
+            uint32_t rxa = ktcp_avail(s->rx_h, s->rx_t);
+            if (s->state == KTCP_OPENING) st = 0u;
+            else if (s->state == KTCP_OPEN) {
+                if (s->err && rxa == 0) st = 3u;
+                else if (s->eof && rxa == 0) st = 2u;
+                else st = 1u;
+            }
+        }
+        lck_mtx_unlock(ktcp_lock);
+        a->scalar_out[0] = st;
+        a->scalar_out_count = 1;
+        return kIOReturnSuccess;
+    }
+    if (sel == USB_MUX_TCP_READ) {
+        if (!a->struct_out)
+            return kIOReturnBadArgument;
+        uint8_t *dst = a->struct_out;
+        uint32_t cap = a->struct_out_size, n = 0;
+        lck_mtx_lock(ktcp_lock);
+        struct ktcp_slot *s = &ktcp->s[idx];
+        if (s->user_owned && !s->want_close) {
+            uint32_t av = ktcp_avail(s->rx_h, s->rx_t);
+            n = av > cap ? cap : av;
+            for (uint32_t k = 0; k < n; k++)
+                dst[k] = s->rx[(s->rx_t + k) & KTCP_MASK];
+            s->rx_t = (s->rx_t + n) & KTCP_MASK;
+        }
+        lck_mtx_unlock(ktcp_lock);
+        a->struct_out_size = n;
+        a->scalar_out_count = 0;
+        return kIOReturnSuccess;
+    }
+    if (sel == USB_MUX_TCP_WRITE) {
+        if (!a->struct_in || !a->scalar_out || a->scalar_out_count < 1)
+            return kIOReturnBadArgument;
+        const uint8_t *src = a->struct_in;
+        uint32_t len = a->struct_in_size, n = 0;
+        lck_mtx_lock(ktcp_lock);
+        struct ktcp_slot *s = &ktcp->s[idx];
+        if (s->user_owned && !s->want_close && !s->want_fin && !s->err) {
+            uint32_t sp = ktcp_free(s->tx_h, s->tx_t);
+            n = len > sp ? sp : len;
+            for (uint32_t k = 0; k < n; k++)
+                s->tx[(s->tx_h + k) & KTCP_MASK] = src[k];
+            s->tx_h = (s->tx_h + n) & KTCP_MASK;
+        }
+        lck_mtx_unlock(ktcp_lock);
+        a->scalar_out[0] = n;
+        a->scalar_out_count = 1;
+        return kIOReturnSuccess;
+    }
+    if (sel == USB_MUX_TCP_FIN) {
+        lck_mtx_lock(ktcp_lock);
+        if (ktcp->s[idx].user_owned)
+            ktcp->s[idx].want_fin = 1;
+        lck_mtx_unlock(ktcp_lock);
+        a->scalar_out_count = 0;
+        return kIOReturnSuccess;
+    }
+    if (sel == USB_MUX_TCP_CLOSE) {
+        lck_mtx_lock(ktcp_lock);
+        if (ktcp->s[idx].user_owned) {
+            ktcp->s[idx].user_owned = 0;
+            ktcp->s[idx].want_close = 1;
+        }
+        lck_mtx_unlock(ktcp_lock);
+        a->scalar_out_count = 0;
+        return kIOReturnSuccess;
+    }
     return kIOReturnUnsupported;
 }
 
@@ -1052,6 +1379,7 @@ static IOReturn usbuc_clientClose(struct usbuc *u)
         active_uc = 0;
     u->owner = 0;
     if (mux_lock) lck_mtx_unlock(mux_lock);
+    ktcp_close_all();
     IOService_terminate(u, 0);
     return kIOReturnSuccess;
 }
@@ -1074,6 +1402,7 @@ static int usbsvc_start(struct usbsvc *s, void *provider)
 {
     if (!IOService_start(s, provider))
         return 0;
+    ktcp_init();
     usb_start();
     IOService_registerService(s, 0);
     svc_up = 1;

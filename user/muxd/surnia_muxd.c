@@ -64,7 +64,7 @@ static void mlog(const char *fmt, ...)
 }
 
 struct mux_conn {
-    int used, fd, connecting, fin_rx, fin_tx, need_ack;
+    int used, slot, connecting, fin_rx, fin_tx, need_ack;
     uint16_t sport, dport;
     uint32_t my_seq, peer_seq;
     uint8_t to_sock[TCP_WIN];
@@ -146,14 +146,69 @@ static int usb_send_frame(const struct usbmux_hdr *in, const void *payload, size
     return usb_send_all(pkt, built + plen);
 }
 
+static int ktcp_open_slot(uint16_t dport)
+{
+    uint64_t in = dport, out = 0xffffffffu;
+    uint32_t nout = 1;
+    if (IOConnectCallMethod(g_conn, USB_MUX_TCP_OPEN, &in, 1, NULL, 0,
+                            &out, &nout, NULL, NULL) != 0)
+        return -1;
+    return out < MAX_CONNS ? (int)out : -1;
+}
+
+static int ktcp_state_slot(int slot)
+{
+    uint64_t in = (uint64_t)slot, out = 3;
+    uint32_t nout = 1;
+    if (IOConnectCallMethod(g_conn, USB_MUX_TCP_STATE, &in, 1, NULL, 0,
+                            &out, &nout, NULL, NULL) != 0)
+        return 3;
+    return (int)out;
+}
+
+static int ktcp_read_slot(int slot, uint8_t *dst, size_t cap)
+{
+    uint64_t in = (uint64_t)slot;
+    size_t sz = cap > USB_MUX_MAX_IO ? USB_MUX_MAX_IO : cap;
+    if (IOConnectCallMethod(g_conn, USB_MUX_TCP_READ, &in, 1, NULL, 0,
+                            NULL, NULL, dst, &sz) != 0)
+        return -1;
+    return (int)sz;
+}
+
+static int ktcp_write_slot(int slot, const uint8_t *src, size_t len)
+{
+    uint64_t in = (uint64_t)slot, out = 0;
+    uint32_t nout = 1;
+    size_t chunk = len > USB_MUX_MAX_IO ? USB_MUX_MAX_IO : len;
+    if (IOConnectCallMethod(g_conn, USB_MUX_TCP_WRITE, &in, 1, src, chunk,
+                            &out, &nout, NULL, NULL) != 0)
+        return -1;
+    return (int)out;
+}
+
+static void ktcp_fin_slot(int slot)
+{
+    uint64_t in = (uint64_t)slot;
+    (void)IOConnectCallMethod(g_conn, USB_MUX_TCP_FIN, &in, 1, NULL, 0,
+                              NULL, NULL, NULL, NULL);
+}
+
+static void ktcp_close_slot(int slot)
+{
+    uint64_t in = (uint64_t)slot;
+    (void)IOConnectCallMethod(g_conn, USB_MUX_TCP_CLOSE, &in, 1, NULL, 0,
+                              NULL, NULL, NULL, NULL);
+}
+
 static void conn_close(struct mux_conn *c)
 {
     if (!c->used)
         return;
-    if (c->fd >= 0)
-        close(c->fd);
+    if (c->slot >= 0)
+        ktcp_close_slot(c->slot);
     memset(c, 0, sizeof(*c));
-    c->fd = -1;
+    c->slot = -1;
 }
 
 static void close_all_conns(void)
@@ -198,7 +253,7 @@ static struct mux_conn *alloc_conn(void)
         if (!g_conns[i].used) {
             memset(&g_conns[i], 0, sizeof(g_conns[i]));
             g_conns[i].used = 1;
-            g_conns[i].fd = -1;
+            g_conns[i].slot = -1;
             return &g_conns[i];
         }
     return NULL;
@@ -245,37 +300,20 @@ static void handle_frame(const struct usbmux_hdr *h, const uint8_t *payload, siz
             send_tcp_raw(h->dport, h->sport, 0, h->seq + 1u, USBMUX_RST, NULL, 0);
             return;
         }
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
+        int slot = ktcp_open_slot(h->dport);
+        mlog("surnia_muxd: SYN %u->%u ktcp slot=%d\n",
+             (unsigned)h->sport, (unsigned)h->dport, slot);
+        if (slot < 0) {
             conn_close(c);
             send_tcp_raw(h->dport, h->sport, 0, h->seq + 1u, USBMUX_RST, NULL, 0);
             return;
         }
-        int fl = fcntl(fd, F_GETFL, 0);
-        if (fl >= 0)
-            fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-        struct sockaddr_in sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sin_family = AF_INET;
-        sa.sin_addr.s_addr = inet_addr("127.0.0.1");
-        sa.sin_port = htons(h->dport);
-        int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
-        mlog("surnia_muxd: SYN %u->%u connect rc=%d errno=%d\n",
-             (unsigned)h->sport, (unsigned)h->dport, rc, rc < 0 ? errno : 0);
-        if (rc < 0 && errno != EINPROGRESS) {
-            close(fd);
-            conn_close(c);
-            send_tcp_raw(h->dport, h->sport, 0, h->seq + 1u, USBMUX_RST, NULL, 0);
-            return;
-        }
-        c->fd = fd;
+        c->slot = slot;
         c->sport = h->sport;
         c->dport = h->dport;
         c->peer_seq = h->seq + 1u;
         c->my_seq = 0;
-        c->connecting = (rc < 0);
-        if (!c->connecting)
-            send_tcp(c, USBMUX_SYN | USBMUX_ACK, NULL, 0);
+        c->connecting = 1;
         return;
     }
 
@@ -302,7 +340,7 @@ static void handle_frame(const struct usbmux_hdr *h, const uint8_t *payload, siz
         c->fin_rx = 1;
         c->peer_seq += 1u;
         if (c->to_sock_len == 0 && !c->connecting)
-            shutdown(c->fd, SHUT_WR);
+            ktcp_fin_slot(c->slot);
         send_tcp(c, USBMUX_ACK, NULL, 0);
     }
 }
@@ -344,9 +382,9 @@ int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
     g_logfd = open("/private/var/surnia-muxd.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-    mlog("surnia_muxd: v4 start pid=%d uid=%d\n", (int)getpid(), (int)getuid());
+    mlog("surnia_muxd: v7 ktcp start pid=%d uid=%d\n", (int)getpid(), (int)getuid());
     for (int i = 0; i < MAX_CONNS; i++)
-        g_conns[i].fd = -1;
+        g_conns[i].slot = -1;
 
     int tries = 0;
     while (!g_conn) {
@@ -379,73 +417,36 @@ int main(void)
             continue;
         }
 
-        int got_usb = 0;
+        int got_usb = 0, did_work = 0;
         drain_usb(&got_usb);
 
-        struct pollfd pfds[MAX_CONNS];
-        int map[MAX_CONNS];
-        int np = 0;
         for (int i = 0; i < MAX_CONNS; i++) {
             struct mux_conn *c = &g_conns[i];
-            if (!c->used || c->fd < 0)
-                continue;
-            short ev = 0;
-            if (!c->fin_tx && !c->connecting)
-                ev |= POLLIN;
-            if (c->connecting || c->to_sock_len > 0)
-                ev |= POLLOUT;
-            if (!ev)
-                continue;
-            pfds[np].fd = c->fd;
-            pfds[np].events = ev;
-            pfds[np].revents = 0;
-            map[np++] = i;
-        }
-
-        int ret = np > 0 ? poll(pfds, (nfds_t)np, got_usb ? 0 : 2) : 0;
-        if (np == 0 && !got_usb)
-            usleep(2000);
-
-        for (int p = 0; ret > 0 && p < np; p++) {
-            short re = pfds[p].revents;
-            if (!re)
-                continue;
-            struct mux_conn *c = &g_conns[map[p]];
-            if (!c->used)
+            if (!c->used || c->slot < 0)
                 continue;
 
-            if ((re & POLLOUT) && c->connecting) {
-                int err = 0;
-                socklen_t el = sizeof(err);
-                int gr = getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &el);
-                mlog("surnia_muxd: conn %u so_err gr=%d e=%d\n", (unsigned)c->dport, gr, err);
-                if (gr < 0 || err != 0) {
+            int st = ktcp_state_slot(c->slot);
+            if (c->connecting) {
+                if (st == 0)
+                    continue;
+                if (st == 3) {
+                    mlog("surnia_muxd: conn %u ktcp err\n", (unsigned)c->dport);
                     send_tcp(c, USBMUX_RST, NULL, 0);
                     conn_close(c);
                     continue;
                 }
+                mlog("surnia_muxd: conn %u ktcp connected st=%d\n", (unsigned)c->dport, st);
                 c->connecting = 0;
                 send_tcp(c, USBMUX_SYN | USBMUX_ACK, NULL, 0);
+                did_work = 1;
             }
 
-            if ((re & POLLOUT) && c->to_sock_len > 0 && !c->connecting) {
-                ssize_t s = send(c->fd, c->to_sock, c->to_sock_len, 0);
-                if (c->dport == USBMUX_LOCKDOWN_PORT) {
-                    char pre[81];
-                    size_t pn = c->to_sock_len < 80 ? c->to_sock_len : 80;
-                    for (size_t k = 0; k < pn; k++) {
-                        uint8_t ch = c->to_sock[k];
-                        pre[k] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
-                    }
-                    pre[pn] = 0;
-                    mlog("surnia_muxd: send %u len=%zu rc=%d e=%d [%02x%02x%02x%02x] %s\n",
-                         (unsigned)c->dport, c->to_sock_len, (int)s, s < 0 ? errno : 0,
-                         c->to_sock[0], c->to_sock[1], c->to_sock[2], c->to_sock[3], pre);
-                } else {
-                    mlog("surnia_muxd: send %u len=%zu rc=%d e=%d\n",
-                         (unsigned)c->dport, c->to_sock_len, (int)s, s < 0 ? errno : 0);
-                }
+            if (c->to_sock_len > 0) {
+                int s = ktcp_write_slot(c->slot, c->to_sock, c->to_sock_len);
                 if (s > 0) {
+                    if (c->dport == USBMUX_LOCKDOWN_PORT)
+                        mlog("surnia_muxd: send %u len=%zu rc=%d\n",
+                             (unsigned)c->dport, c->to_sock_len, s);
                     size_t rem = c->to_sock_len - (size_t)s;
                     if (rem)
                         memmove(c->to_sock, c->to_sock + s, rem);
@@ -455,40 +456,45 @@ int main(void)
                         send_tcp(c, USBMUX_ACK, NULL, 0);
                     }
                     if (rem == 0 && c->fin_rx)
-                        shutdown(c->fd, SHUT_WR);
-                } else if (s < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                        ktcp_fin_slot(c->slot);
+                    did_work = 1;
+                } else if (s < 0) {
                     send_tcp(c, USBMUX_RST, NULL, 0);
                     conn_close(c);
                     continue;
                 }
             }
 
-            if ((re & POLLIN) && !c->fin_tx && !c->connecting) {
+            if (!c->fin_tx) {
                 uint8_t buf[TX_CHUNK];
-                ssize_t r = recv(c->fd, buf, sizeof(buf), 0);
-                mlog("surnia_muxd: recv %u rc=%d e=%d\n",
-                     (unsigned)c->dport, (int)r, r < 0 ? errno : 0);
+                int r = ktcp_read_slot(c->slot, buf, sizeof(buf));
                 if (r > 0) {
+                    if (c->dport == USBMUX_LOCKDOWN_PORT)
+                        mlog("surnia_muxd: recv %u rc=%d\n", (unsigned)c->dport, r);
                     send_tcp(c, USBMUX_ACK, buf, (size_t)r);
-                } else if (r == 0) {
-                    c->fin_tx = 1;
-                    send_tcp(c, USBMUX_FIN | USBMUX_ACK, NULL, 0);
-                } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    did_work = 1;
+                } else if (r < 0) {
                     send_tcp(c, USBMUX_RST, NULL, 0);
                     conn_close(c);
                     continue;
-                }
-            }
-
-            if (re & (POLLERR | POLLHUP | POLLNVAL)) {
-                if (!c->fin_tx && !c->connecting) {
+                } else if (st == 2) {
+                    mlog("surnia_muxd: recv %u EOF\n", (unsigned)c->dport);
                     c->fin_tx = 1;
                     send_tcp(c, USBMUX_FIN | USBMUX_ACK, NULL, 0);
+                    did_work = 1;
+                } else if (st == 3) {
+                    mlog("surnia_muxd: recv %u ERR\n", (unsigned)c->dport);
+                    send_tcp(c, USBMUX_RST, NULL, 0);
+                    conn_close(c);
+                    continue;
                 }
             }
 
             if (c->used && c->fin_rx && c->fin_tx && c->to_sock_len == 0)
                 conn_close(c);
         }
+
+        if (!got_usb && !did_work)
+            usleep(2000);
     }
 }
