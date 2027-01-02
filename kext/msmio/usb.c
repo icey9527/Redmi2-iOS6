@@ -78,6 +78,8 @@ static int force_mode;                  /* msmusb=2 */
 static int force_fs;                    /* msmusbfs=1 */
 
 static uint32_t n_reset, n_setup, n_stall, n_mux_rx, n_mux_tx, n_err;
+static volatile int svc_up, uc_opens, uc_st, uc_rd, uc_wr;
+static volatile uint32_t last_cfg;
 static int mux_logged;
 static uint32_t hb_cap, hb_portsc0, hb_tick, hb_vp, hb_phyc;
 static int hb_r7, hb_r13, hb_vid, hb_pid, hb_func, hb_otg, hb_misc, hb_stage;
@@ -347,8 +349,11 @@ static void ep0_apply(void)
     if (dev.address)
         wr(CI_DEVICEADDR, CI_DEVICEADDR_VALUE(dev.address));
     const struct usb_setup *s = &ep0_pending;
-    if (s->b_request == 9)                      /* SET_CONFIGURATION */
+    if (s->b_request == 9) {                    /* SET_CONFIGURATION */
+        last_cfg = dev.configuration;
+        IOLog("msmusb: SET_CONFIG %u\n", (unsigned)dev.configuration);
         bulk_enable(dev.configuration >= USB_CONFIG_VALUE);
+    }
     if ((s->b_request == 1 || s->b_request == 3) &&
         (s->bm_request_type & 0x1fu) == 2 && s->w_value == 0) {
         unsigned num = s->w_index & 0x0fu;      /* endpoint halt */
@@ -855,11 +860,13 @@ static void usb_thread(void *arg, int wait_result)
                 if (++hb_tick >= 100) {         /* heartbeat ~every 10 s */
                     hb_tick = 0;
                     IOLog("msmusb: hb stg=%d r=%d/%d cap=%08x id=%02x:%02x vp=%08x phyc=%08x f/o/m=%02x/%02x/%02x "
-                          "p0=%08x p=%08x s=%08x c=%08x rst=%u set=%u err=%u\n",
+                          "p0=%08x p=%08x s=%08x c=%08x rst=%u set=%u err=%u svc=%d cfg=%u uc=%d/%d/%d/%d rx=%u tx=%u\n",
                           hb_stage, hb_r7, hb_r13, hb_cap, hb_vid & 0xff, hb_pid & 0xff,
                           hb_vp, hb_phyc, hb_func & 0xff, hb_otg & 0xff, hb_misc & 0xff,
                           hb_portsc0, rd(CI_PORTSC), rd(CI_USBSTS), rd(CI_USBCMD),
-                          n_reset, n_setup, n_err);
+                          n_reset, n_setup, n_err,
+                          svc_up, (unsigned)last_cfg, uc_opens, uc_st, uc_rd, uc_wr,
+                          n_mux_rx, n_mux_tx);
                 }
                 if (!force_mode) {
                     int vbus = vbus_present();
@@ -973,6 +980,7 @@ static IOReturn usbuc_extMethod(struct usbuc *u, uint32_t sel, struct usb_ext_ar
     if (sel == USB_MUX_STATUS) {
         if (!a->scalar_out || a->scalar_out_count < 1)
             return kIOReturnBadArgument;
+        uc_st++;
         a->scalar_out[0] = usb_mux_connected() ? 1u : 0u;
         a->scalar_out_count = 1;
         static int st_logged;
@@ -985,6 +993,7 @@ static IOReturn usbuc_extMethod(struct usbuc *u, uint32_t sel, struct usb_ext_ar
     if (sel == USB_MUX_READ) {
         if (!a->struct_out)
             return kIOReturnBadArgument;
+        uc_rd++;
         int n = usb_mux_read(a->struct_out, a->struct_out_size);
         a->struct_out_size = (uint32_t)(n > 0 ? n : 0);
         a->scalar_out_count = 0;
@@ -998,6 +1007,7 @@ static IOReturn usbuc_extMethod(struct usbuc *u, uint32_t sel, struct usb_ext_ar
     if (sel == USB_MUX_WRITE) {
         if (!a->struct_in || !a->scalar_out || a->scalar_out_count < 1)
             return kIOReturnBadArgument;
+        uc_wr++;
         int n = usb_mux_write(a->struct_in, a->struct_in_size);
         a->scalar_out[0] = (uint64_t)(n > 0 ? n : 0);
         a->scalar_out_count = 1;
@@ -1030,6 +1040,7 @@ static int usbuc_start(struct usbuc *u, void *provider)
     if (mux_lock) lck_mtx_lock(mux_lock);
     active_uc = u;
     if (mux_lock) lck_mtx_unlock(mux_lock);
+    uc_opens++;
     IOLog("msmusb: uc started (client attached)\n");
     return 1;
 }
@@ -1065,6 +1076,7 @@ static int usbsvc_start(struct usbsvc *s, void *provider)
         return 0;
     usb_start();
     IOService_registerService(s, 0);
+    svc_up = 1;
     IOLog("msmusb: MSMUSB service registered\n");
     return 1;
 }
