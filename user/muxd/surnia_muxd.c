@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,9 +40,28 @@ extern kern_return_t IOConnectCallMethod(io_connect_t conn, uint32_t selector,
                                          uint64_t *out, uint32_t *nout,
                                          void *struct_out, size_t *struct_out_size);
 
-#define MAX_CONNS 16
-#define TCP_WIN   65536u
+#define MAX_CONNS 8
+#define TCP_WIN   32768u
 #define TX_CHUNK  3840u /* 3840 + 36 <= USB_MUX_MAX_IO (4096) */
+
+static int g_logfd = -1;
+static void mlog(const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0)
+        return;
+    if (n >= (int)sizeof(buf))
+        n = (int)sizeof(buf) - 1;
+    (void)write(2, buf, (size_t)n);
+    if (g_logfd >= 0) {
+        (void)write(g_logfd, buf, (size_t)n);
+        (void)fsync(g_logfd);
+    }
+}
 
 struct mux_conn {
     int used, fd, connecting, fin_rx, fin_tx, need_ack;
@@ -198,9 +218,9 @@ static void handle_frame(const struct usbmux_hdr *h, const uint8_t *payload, siz
         reply.protocol = USBMUX_PROTO_VERSION;
         reply.major = g_mux_ver;
         reply.minor = 0;
-        (void)usb_send_frame(&reply, NULL, 0);
-        fprintf(stderr, "surnia_muxd: version %u handshake (host major=%u minor=%u)\n",
-                g_mux_ver, h->major, h->minor);
+        int sret = usb_send_frame(&reply, NULL, 0);
+        mlog("surnia_muxd: version %u handshake (host major=%u minor=%u) send=%d\n",
+             g_mux_ver, h->major, h->minor, sret);
         return;
     }
 
@@ -240,6 +260,8 @@ static void handle_frame(const struct usbmux_hdr *h, const uint8_t *payload, siz
         sa.sin_addr.s_addr = inet_addr("127.0.0.1");
         sa.sin_port = htons(h->dport);
         int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+        mlog("surnia_muxd: SYN %u->%u connect rc=%d errno=%d\n",
+             (unsigned)h->sport, (unsigned)h->dport, rc, rc < 0 ? errno : 0);
         if (rc < 0 && errno != EINPROGRESS) {
             close(fd);
             conn_close(c);
@@ -300,8 +322,8 @@ static void drain_usb(int *got_any)
         if (rc == 1)
             break;
         if (rc < 0 || h.length > sizeof(g_rxbuf)) {
-            fprintf(stderr, "surnia_muxd: bad hdr rc=%d proto=%u len=%u rxlen=%zu\n",
-                    rc, h.protocol, h.length, g_rxlen);
+            mlog("surnia_muxd: bad hdr rc=%d proto=%u len=%u rxlen=%zu\n",
+                 rc, h.protocol, h.length, g_rxlen);
             g_rxlen = 0;
             break;
         }
@@ -318,22 +340,31 @@ static void drain_usb(int *got_any)
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
+    g_logfd = open("/private/var/surnia-muxd.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    mlog("surnia_muxd: v4 start pid=%d uid=%d\n", (int)getpid(), (int)getuid());
     for (int i = 0; i < MAX_CONNS; i++)
         g_conns[i].fd = -1;
 
+    int tries = 0;
     while (!g_conn) {
         io_service_t svc = IOServiceGetMatchingService(kIOMasterPortDefault,
                                                        IOServiceMatching(USB_MUX_CLASS));
         if (svc) {
             kern_return_t kr = IOServiceOpen(svc, mach_task_self_, 0, &g_conn);
             IOObjectRelease(svc);
-            if (kr != 0)
+            if (kr != 0) {
+                if (tries < 5)
+                    mlog("surnia_muxd: IOServiceOpen failed kr=%#x\n", (unsigned)kr);
                 g_conn = 0;
+            }
+        } else if (tries == 0 || tries == 10 || tries == 30) {
+            mlog("surnia_muxd: MSMUSB not found (try %d)\n", tries);
         }
+        tries++;
         if (!g_conn)
             usleep(500000);
     }
-    fprintf(stderr, "surnia_muxd: attached to %s\n", USB_MUX_CLASS);
+    mlog("surnia_muxd: attached to %s conn=%u (tries=%d)\n", USB_MUX_CLASS, (unsigned)g_conn, tries);
 
     for (;;) {
         if (!usb_connected()) {

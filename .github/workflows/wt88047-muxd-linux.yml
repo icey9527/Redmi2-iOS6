@@ -70,10 +70,10 @@ jobs:
             VER_ARGS="-platform_version ios 6.0 6.0"
           fi
           mkdir -p out/muxd dist
-          CC="clang --target=armv7-apple-ios9.0 -arch armv7 -mfpu=neon -mthumb -fno-optimize-sibling-calls -DWT88047 -O2 -Wall -Werror -std=gnu11 -fvisibility=hidden -fno-stack-protector -Wno-incompatible-sysroot -Wno-unused-command-line-argument -nostdinc -isystem $RES_INC -isystem $ZIG_INC -Ikext/msmio -Iuser/muxd"
+          CC="clang --target=armv7-apple-ios6.0 -arch armv7 -mthumb -D_FORTIFY_SOURCE=0 -fno-optimize-sibling-calls -DWT88047 -O2 -Wall -Werror -std=gnu11 -fvisibility=hidden -fno-stack-protector -fno-builtin -Wno-incompatible-sysroot -Wno-unused-command-line-argument -nostdinc -isystem $RES_INC -isystem $ZIG_INC -Ikext/msmio -Iuser/muxd"
           $CC -c user/muxd/surnia_muxd.c -o out/muxd/surnia_muxd.o
           $CC -c kext/msmio/usbcore.c -o out/muxd/usbcore.o
-          "$LD" -arch armv7 $VER_ARGS -e _main -dead_strip \
+          "$LD" -arch armv7 $VER_ARGS -e _main \
             out/muxd/surnia_muxd.o out/muxd/usbcore.o \
             gpu/toolchain/stubs/IOKit.tbd \
             gpu/toolchain/stubs/CoreFoundation.tbd \

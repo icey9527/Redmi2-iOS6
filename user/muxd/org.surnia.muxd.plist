@@ -12,11 +12,9 @@
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
-	<key>UserName</key>
-	<string>root</string>
 	<key>StandardOutPath</key>
-	<string>/dev/console</string>
+	<string>/private/var/surnia-muxd-stdio.log</string>
 	<key>StandardErrorPath</key>
-	<string>/dev/console</string>
+	<string>/private/var/surnia-muxd-stdio.log</string>
 </dict>
 </plist>
