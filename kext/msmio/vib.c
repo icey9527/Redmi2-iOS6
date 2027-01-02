@@ -169,7 +169,7 @@ static int vib_start(void *self, void *provider)
     jack_start();
     modem_go();
 #else
-    (void)wlan_id;
+    wlan_id(provider);          /* WT88047: avoids 3x10s MobileGestalt UDID/Wi-Fi waits */
     flash_start();
     jack_start();               /* WT88047: MBHC detection + GPIO8/117 routing */
 #endif

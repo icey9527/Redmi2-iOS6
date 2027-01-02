@@ -624,6 +624,21 @@ static int mmc_init(struct sdhc *h)
         }
     }
     h->bus_width = chosen;
+    /* High-speed eMMC (50 MHz) with EXT_CSD read-back fallback to 25 MHz. */
+    if ((ext[196] & 0x02u) &&
+        !cmd(h, 6, sd_mmc_switch_arg(185u, 1u), SD_RSP_R1B, &r, DIR_NONE, 0, 0) &&
+        !wait_ready(h)) {
+        IODelay(100);
+        hw8(h, SDHCI_HOST_CONTROL, hr8(h, SDHCI_HOST_CONTROL) | HCTL_HISPD);
+        if (set_clock(h, 50000000u) ||
+            cmd(h, 8, 0, SD_RSP_R1, &r, DIR_READ, 1, ext) ||
+            (ext_sec && sd_ext_csd_sectors(ext) != ext_sec)) {
+            hw8(h, SDHCI_HOST_CONTROL, hr8(h, SDHCI_HOST_CONTROL) & (uint8_t)~HCTL_HISPD);
+            set_clock(h, 25000000u);
+            cmd(h, 6, sd_mmc_switch_arg(185u, 0u), SD_RSP_R1B, &r, DIR_NONE, 0, 0);
+            wait_ready(h);
+        }
+    }
     return 0;
 }
 
