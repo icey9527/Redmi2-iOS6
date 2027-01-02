@@ -248,36 +248,51 @@ static void jack_thread(void *arg, int wait_result)
     }
     struct jack_state s = { 0, -1, 0, 0, -1, 0, -1 };
     uint8_t last_rt = 0xff;
+    int rt_level_seen = 0;
+    int cooldown = 0;
     for (;;) {
         IOSleep(100);
+        if (cooldown > 0)
+            cooldown--;
         uint8_t rt = ard(MBHC_INT_RT_STS);
         uint8_t lat = ard(MBHC_INT_LATCH_STS);
+        if (rt & MBHC_RT_SWITCH)
+            rt_level_seen = 1;
         if (rt != last_rt || (lat & 0xf8u)) {
-            LOG("MBHC rt %02x -> %02x (sw=%u ir=%u ir1=%u pr=%u rl=%u lat=%02x det1=%02x r1=%02x)",
+            LOG("MBHC rt %02x -> %02x (sw=%u ir=%u ir1=%u pr=%u rl=%u lat=%02x det1=%02x r1=%02x lvl=%d cd=%d)",
                 last_rt, rt, !!(rt & MBHC_RT_SWITCH), !!(rt & MBHC_RT_INS_REM),
                 !!(rt & MBHC_RT_INS_REM1), !!(rt & MBHC_RT_BTN_PRESS),
-                !!(rt & MBHC_RT_BTN_REL), lat, ard(MBHC_DET_CTL_1), ard(MBHC_RESULT_1));
+                !!(rt & MBHC_RT_BTN_REL), lat, ard(MBHC_DET_CTL_1), ard(MBHC_RESULT_1),
+                rt_level_seen, cooldown);
             last_rt = rt;
             if (lat & 0xf8u)
                 spmi_write(PM8916_SID_1, MBHC_INT_LATCH_CLR, (uint8_t)(lat & 0xf8u));
         }
         uint8_t result = (rt & MBHC_RT_BTN_PRESS) ? ard(MBHC_RESULT_1) : 0;
-        enum jack_event ev = jack_sample(&s, rt, result, 3);
-        /* Fallback for pulse-only switch IRQ missed between 100 ms polls. */
-        if (ev == JACK_EV_NONE && (lat & MBHC_RT_SWITCH) && !(rt & MBHC_RT_SWITCH)) {
+        /* WT88047's MBHC_INT_RT_STS bit7 is pulse-only (stays 0 while plugged in);
+         * don't let rt==0 emit a spurious JACK_EV_REMOVE unless level mode was seen. */
+        uint8_t rt_in = rt_level_seen ? rt : (uint8_t)((rt & ~MBHC_RT_SWITCH) | (s.in ? MBHC_RT_SWITCH : 0));
+        enum jack_event ev = jack_sample(&s, rt_in, result, 3);
+        if (!rt_level_seen && cooldown == 0 && (lat & MBHC_RT_SWITCH)) {
             s.in = !s.in;
+            s.candidate = -1;
+            s.stable = 0;
+            s.btn_down = 0;
+            s.headset = s.in ? 1 : -1;
             ev = s.in ? JACK_EV_INSERT : JACK_EV_REMOVE;
+            cooldown = 6; /* 600 ms debounce across DET_CTL_1 edge flip */
         }
         switch (ev) {
         case JACK_EV_INSERT:
-            LOG("headset inserted (%s)", s.headset ? "4-pole headset" : "3-pole headphone");
             a(MBHC_DET_CTL_1, 0x20, 0); /* flip to removal detection */
+            LOG("headset inserted (%s, det1=%02x)",
+                s.headset ? "4-pole headset" : "3-pole headphone", ard(MBHC_DET_CTL_1));
             route_wt(1);
             audio_jack(1);
             break;
         case JACK_EV_REMOVE:
-            LOG("headset removed");
             a(MBHC_DET_CTL_1, 0x20, 0x20); /* flip to insertion detection */
+            LOG("headset removed (det1=%02x)", ard(MBHC_DET_CTL_1));
             route_wt(0);
             audio_jack(0);
             break;

@@ -461,6 +461,7 @@ static IOReturn uc_method(struct camuc *u, uint32_t sel, struct camargs *a, void
     case CAM_FLASH:
         rc = in[0] > 2 ? kIOReturnBadArgument : flash_set((int)in[0], (uint32_t)in[1]) < 0
                  ? kIOReturnUnsupported : kIOReturnSuccess;
+        IOLog("msmcam: CAM_FLASH mode=%u ms=%u rc=%#x\n", (unsigned)in[0], (unsigned)in[1], (unsigned)rc);
         o[0] = in[0];
         break;
     case CAM_PATTERN:

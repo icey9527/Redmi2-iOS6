@@ -237,11 +237,11 @@ int usb_mux_connected(void) { return running && bulk_on; }
 static void mux_rx(const uint8_t *buf, unsigned len)
 {
     n_mux_rx += len;
-    if (!mux_logged && len) {
-        mux_logged = 1;
+    if (mux_logged < 4 && len) {
+        mux_logged++;
         struct usbmux_hdr h;
         int rc = usbmux_hdr_parse(buf, len, 0, &h);
-        IOLog("msmusb: first mux frame %u B, parse %d", len, rc);
+        IOLog("msmusb: mux rx #%d %u B, parse %d", mux_logged, len, rc);
         if (!rc)
             IOLog(" proto %u len %u ver %u major %u minor %u sport %u dport %u flags %02x",
                   h.protocol, h.length, h.version, h.major, h.minor,
@@ -279,10 +279,18 @@ static void mux_tx_pump(void)
     for (unsigned i = 0; i < n; i++)
         e->buf[i] = tx_ring[(tx_tail + i) % RING_SIZE];
     int will_drain = (n == avail);
+    static unsigned tx_logged;
     if (!ep_prime(5, 1, n)) {
         tx_tail += n;
         n_mux_tx += n;
         tx_need_zlp = (will_drain && (n % USB_BULK_MAX_PACKET) == 0);
+        if (tx_logged < 4) {
+            tx_logged++;
+            IOLog("msmusb: mux tx prime #%u %u B zlp=%d\n", tx_logged, n, tx_need_zlp);
+        }
+    } else if (tx_logged < 4) {
+        tx_logged++;
+        IOLog("msmusb: mux tx prime #%u FAILED %u B\n", tx_logged, n);
     }
     if (mux_lock) lck_mtx_unlock(mux_lock);
 }
@@ -967,6 +975,11 @@ static IOReturn usbuc_extMethod(struct usbuc *u, uint32_t sel, struct usb_ext_ar
             return kIOReturnBadArgument;
         a->scalar_out[0] = usb_mux_connected() ? 1u : 0u;
         a->scalar_out_count = 1;
+        static int st_logged;
+        if (!st_logged) {
+            st_logged = 1;
+            IOLog("msmusb: uc first STATUS -> %u\n", (unsigned)a->scalar_out[0]);
+        }
         return kIOReturnSuccess;
     }
     if (sel == USB_MUX_READ) {
@@ -975,6 +988,11 @@ static IOReturn usbuc_extMethod(struct usbuc *u, uint32_t sel, struct usb_ext_ar
         int n = usb_mux_read(a->struct_out, a->struct_out_size);
         a->struct_out_size = (uint32_t)(n > 0 ? n : 0);
         a->scalar_out_count = 0;
+        static int rd_logged;
+        if (n > 0 && rd_logged < 4) {
+            rd_logged++;
+            IOLog("msmusb: uc READ #%d -> %d B\n", rd_logged, n);
+        }
         return kIOReturnSuccess;
     }
     if (sel == USB_MUX_WRITE) {
@@ -983,6 +1001,12 @@ static IOReturn usbuc_extMethod(struct usbuc *u, uint32_t sel, struct usb_ext_ar
         int n = usb_mux_write(a->struct_in, a->struct_in_size);
         a->scalar_out[0] = (uint64_t)(n > 0 ? n : 0);
         a->scalar_out_count = 1;
+        static int wr_logged;
+        if (wr_logged < 4) {
+            wr_logged++;
+            IOLog("msmusb: uc WRITE #%d in=%u queued=%d\n",
+                  wr_logged, a->struct_in_size, n);
+        }
         return kIOReturnSuccess;
     }
     return kIOReturnUnsupported;
@@ -990,8 +1014,11 @@ static IOReturn usbuc_extMethod(struct usbuc *u, uint32_t sel, struct usb_ext_ar
 
 static int usbuc_initWithTask(struct usbuc *u, task_t task, void *sec, uint32_t type)
 {
-    if (IOUserClient_clientHasPrivilege(sec, "root") != kIOReturnSuccess)
+    IOReturn pr = IOUserClient_clientHasPrivilege(sec, "root");
+    if (pr != kIOReturnSuccess) {
+        IOLog("msmusb: uc clientHasPrivilege root failed: %#x\n", pr);
         return 0;
+    }
     return IOUserClient_initWithTask(u, task, sec, type);
 }
 
@@ -1003,6 +1030,7 @@ static int usbuc_start(struct usbuc *u, void *provider)
     if (mux_lock) lck_mtx_lock(mux_lock);
     active_uc = u;
     if (mux_lock) lck_mtx_unlock(mux_lock);
+    IOLog("msmusb: uc started (client attached)\n");
     return 1;
 }
 
@@ -1037,6 +1065,7 @@ static int usbsvc_start(struct usbsvc *s, void *provider)
         return 0;
     usb_start();
     IOService_registerService(s, 0);
+    IOLog("msmusb: MSMUSB service registered\n");
     return 1;
 }
 
@@ -1048,16 +1077,20 @@ static IOReturn usbsvc_newUC(struct usbsvc *s, task_t task, void *sec, uint32_t 
     lck_mtx_lock(mux_lock);
     int busy = (active_uc != 0);
     lck_mtx_unlock(mux_lock);
-    if (busy)
+    if (busy) {
+        IOLog("msmusb: newUC rejected (busy)\n");
         return (IOReturn)0xe00002c5u; /* kIOReturnBusy / Exclusive */
+    }
     struct usbuc *u = usbuc_alloc(&usbuc_meta);
     if (!u)
         return kIOReturnNoMemory;
     if (!usbuc_initWithTask(u, task, sec, type) || !IOService_attach(u, s)) {
+        IOLog("msmusb: newUC init/attach failed\n");
         os_release(u);
         return kIOReturnError;
     }
     if (!usbuc_start(u, s)) {
+        IOLog("msmusb: newUC start failed\n");
         IOService_detach(u, s);
         os_release(u);
         return kIOReturnError;
