@@ -33,6 +33,7 @@
 #include "soc.h"
 #include "msmio.h"
 #include "usbcore.h"
+#include "usbuser.h"
 
 /* GCC USB clock block (gcc-msm8916.c offsets from GCC_BASE). */
 #define GCC_USB_HS_BCR          (GCC_BASE + 0x41000u)
@@ -85,6 +86,8 @@ static int hb_r7, hb_r13, hb_vid, hb_pid, hb_func, hb_otg, hb_misc, hb_stage;
  * each (this thread vs the bridge), indices only move forward. */
 static uint8_t rx_ring[RING_SIZE], tx_ring[RING_SIZE];
 static volatile uint32_t rx_head, rx_tail, tx_head, tx_tail;
+static void *mux_lock;
+static int tx_need_zlp;
 
 static uint32_t rd(unsigned off) { return usb_regs[off / 4]; }
 static void wr(unsigned off, uint32_t v)
@@ -209,20 +212,24 @@ static int ep_done_bytes(unsigned num, int in)
 
 int usb_mux_read(uint8_t *dst, unsigned cap)
 {
+    if (mux_lock) lck_mtx_lock(mux_lock);
     unsigned n = 0;
     while (n < cap && rx_tail != rx_head) {
         dst[n++] = rx_ring[rx_tail % RING_SIZE];
         rx_tail++;
     }
+    if (mux_lock) lck_mtx_unlock(mux_lock);
     return (int)n;
 }
 int usb_mux_write(const uint8_t *src, unsigned len)
 {
+    if (mux_lock) lck_mtx_lock(mux_lock);
     unsigned n = 0;
     while (n < len && tx_head - tx_tail < RING_SIZE) {
         tx_ring[tx_head % RING_SIZE] = src[n++];
         tx_head++;
     }
+    if (mux_lock) lck_mtx_unlock(mux_lock);
     return (int)n;
 }
 int usb_mux_connected(void) { return running && bulk_on; }
@@ -241,30 +248,43 @@ static void mux_rx(const uint8_t *buf, unsigned len)
                   h.sport, h.dport, h.flags);
         IOLog("\n");
     }
+    if (mux_lock) lck_mtx_lock(mux_lock);
     for (unsigned i = 0; i < len; i++) {
         if (rx_head - rx_tail >= RING_SIZE) {
             n_err++;                            /* bridge not draining yet */
-            return;
+            break;
         }
         rx_ring[rx_head % RING_SIZE] = buf[i];
         rx_head++;
     }
+    if (mux_lock) lck_mtx_unlock(mux_lock);
 }
 
 static void mux_tx_pump(void)
 {
     struct ep_state *e = &eps[5][1];
-    if (!bulk_on || e->busy || tx_head == tx_tail)
+    if (!bulk_on || e->busy)
         return;
-    unsigned n = tx_head - tx_tail;
-    if (n > MUX_BUF)
-        n = MUX_BUF;
+    if (mux_lock) lck_mtx_lock(mux_lock);
+    unsigned avail = tx_head - tx_tail;
+    if (avail == 0) {
+        int zlp = tx_need_zlp;
+        tx_need_zlp = 0;
+        if (mux_lock) lck_mtx_unlock(mux_lock);
+        if (zlp)
+            ep_prime(5, 1, 0);
+        return;
+    }
+    unsigned n = avail > MUX_BUF ? MUX_BUF : avail;
     for (unsigned i = 0; i < n; i++)
         e->buf[i] = tx_ring[(tx_tail + i) % RING_SIZE];
+    int will_drain = (n == avail);
     if (!ep_prime(5, 1, n)) {
         tx_tail += n;
         n_mux_tx += n;
+        tx_need_zlp = (will_drain && (n % USB_BULK_MAX_PACKET) == 0);
     }
+    if (mux_lock) lck_mtx_unlock(mux_lock);
 }
 
 /* ---- EP0 ---- */
@@ -470,8 +490,6 @@ static void poll_hw(void)
                     int moved = ep_done_bytes(4, 0);
                     if (moved > 0)
                         mux_rx(eps[4][0].buf, (unsigned)moved);
-                    if (bulk_on)
-                        ep_prime(4, 0, MUX_BUF);
                 } else if (num == 2 && !in) {
                     ep_done_bytes(2, 0);        /* PTP sink */
                     if (bulk_on)
@@ -489,6 +507,14 @@ static void poll_hw(void)
         wr(CI_USBSTS, sts & (CI_STS_UEI | CI_STS_SLI | CI_STS_PCI));
     } else if (sts & CI_STS_UI) {
         wr(CI_USBSTS, CI_STS_UI);
+    }
+    /* Re-prime EP4 OUT only when ring has space for a full transfer (NAK backpressure). */
+    if (bulk_on && !eps[4][0].busy) {
+        if (mux_lock) lck_mtx_lock(mux_lock);
+        unsigned used = rx_head - rx_tail;
+        if (mux_lock) lck_mtx_unlock(mux_lock);
+        if (RING_SIZE - used >= MUX_BUF)
+            ep_prime(4, 0, MUX_BUF);
     }
     mux_tx_pump();
 }
@@ -652,7 +678,10 @@ static int gadget_start(void)
     bulk_on = 0;
     ep0_state = EP0_IDLE;
     mux_logged = 0;
+    if (mux_lock) lck_mtx_lock(mux_lock);
     rx_head = rx_tail = tx_head = tx_tail = 0;
+    tx_need_zlp = 0;
+    if (mux_lock) lck_mtx_unlock(mux_lock);
     uint32_t c = ci_epctrl_enable(0, 0, CI_EP_TYPE_CONTROL) | CI_EPCTRL_RX_IOS;
     c = ci_epctrl_enable(c, 1, CI_EP_TYPE_CONTROL);
     wr(CI_ENDPTCTRL(0), c);
@@ -866,6 +895,8 @@ void usb_start(void)
     force_mode = on == 2;
     if (started)
         return;
+    if (!mux_lock)
+        mux_lock = IOLockAlloc();
     started = 1;
     void *th;
     if (kernel_thread_start(usb_thread, 0, &th)) {
@@ -875,4 +906,199 @@ void usb_start(void)
     thread_deallocate(th);
     IOLog("msmusb: USB device-mode thread up%s%s\n",
           force_mode ? " (forced)" : "", force_fs ? " (force FS)" : "");
+}
+
+/* ---- MSMUSB IOService + MSMUSBUserClient (for surnia_muxd) ---- */
+
+struct usb_ext_args {
+    uint32_t version, selector;
+    ipc_port_t async_wake_port;
+    void *async_reference;
+    uint32_t async_reference_count;
+    const uint64_t *scalar_in;
+    uint32_t scalar_in_count;
+    const void *struct_in;
+    uint32_t struct_in_size;
+    void *struct_in_desc;
+    uint64_t *scalar_out;
+    uint32_t scalar_out_count;
+    void *struct_out;
+    uint32_t struct_out_size;
+    void *struct_out_desc;
+};
+
+struct usbuc {
+    vfn *vptr;
+    uint8_t base[SIZEOF_IOUSERCLIENT - sizeof(vfn *)];
+    void *owner;
+};
+struct usbsvc {
+    vfn *vptr;
+    uint8_t base[SIZEOF_IOSERVICE - sizeof(vfn *)];
+};
+
+static struct usbuc *active_uc;
+static struct { vfn *vptr; uint32_t fields[5]; } usbsvc_meta, usbuc_meta;
+static vfn usbsvc_meta_vt[VT_META_SLOTS], usbuc_meta_vt[VT_META_SLOTS];
+static vfn usbsvc_vt[VT_IOSERVICE_SLOTS], usbuc_vt[VT_IOUSERCLIENT_SLOTS];
+
+static const void *usbuc_getMeta(const void *self) { (void)self; return &usbuc_meta; }
+static const void *usbsvc_getMeta(const void *self) { (void)self; return &usbsvc_meta; }
+
+static IOReturn usbuc_extMethod(struct usbuc *u, uint32_t sel, struct usb_ext_args *a,
+                                void *disp, void *target, void *ref)
+{
+    (void)disp; (void)target; (void)ref;
+    if (!u->owner)
+        return kIOReturnNotReady;
+    if (sel >= USB_MUX_NSEL || a->struct_in_size > USB_MUX_MAX_IO ||
+        a->struct_out_size > USB_MUX_MAX_IO)
+        return kIOReturnBadArgument;
+    if (sel == USB_MUX_STATUS) {
+        if (!a->scalar_out || a->scalar_out_count < 1)
+            return kIOReturnBadArgument;
+        a->scalar_out[0] = usb_mux_connected() ? 1u : 0u;
+        a->scalar_out_count = 1;
+        return kIOReturnSuccess;
+    }
+    if (sel == USB_MUX_READ) {
+        if (!a->struct_out)
+            return kIOReturnBadArgument;
+        int n = usb_mux_read(a->struct_out, a->struct_out_size);
+        a->struct_out_size = (uint32_t)(n > 0 ? n : 0);
+        a->scalar_out_count = 0;
+        return kIOReturnSuccess;
+    }
+    if (sel == USB_MUX_WRITE) {
+        if (!a->struct_in || !a->scalar_out || a->scalar_out_count < 1)
+            return kIOReturnBadArgument;
+        int n = usb_mux_write(a->struct_in, a->struct_in_size);
+        a->scalar_out[0] = (uint64_t)(n > 0 ? n : 0);
+        a->scalar_out_count = 1;
+        return kIOReturnSuccess;
+    }
+    return kIOReturnUnsupported;
+}
+
+static int usbuc_initWithTask(struct usbuc *u, task_t task, void *sec, uint32_t type)
+{
+    if (IOUserClient_clientHasPrivilege(sec, "root") != kIOReturnSuccess)
+        return 0;
+    return IOUserClient_initWithTask(u, task, sec, type);
+}
+
+static int usbuc_start(struct usbuc *u, void *provider)
+{
+    if (!IOService_start(u, provider))
+        return 0;
+    u->owner = provider;
+    if (mux_lock) lck_mtx_lock(mux_lock);
+    active_uc = u;
+    if (mux_lock) lck_mtx_unlock(mux_lock);
+    return 1;
+}
+
+static IOReturn usbuc_clientClose(struct usbuc *u)
+{
+    if (mux_lock) lck_mtx_lock(mux_lock);
+    if (active_uc == u)
+        active_uc = 0;
+    u->owner = 0;
+    if (mux_lock) lck_mtx_unlock(mux_lock);
+    IOService_terminate(u, 0);
+    return kIOReturnSuccess;
+}
+
+static struct usbuc *usbuc_d1(struct usbuc *u) { IOUserClient_dtor(u); return u; }
+static void usbuc_d0(struct usbuc *u) { IOUserClient_dtor(u); OSObject_delete(u, sizeof(*u)); }
+static void *usbuc_alloc(const void *meta)
+{
+    (void)meta;
+    struct usbuc *u = OSObject_new(sizeof(*u));
+    if (!u) return 0;
+    bzero(u, sizeof(*u));
+    IOUserClient_ctor(u, &usbuc_meta);
+    u->vptr = usbuc_vt;
+    OSMetaClass_instanceConstructed(&usbuc_meta);
+    return u;
+}
+
+static int usbsvc_start(struct usbsvc *s, void *provider)
+{
+    if (!IOService_start(s, provider))
+        return 0;
+    usb_start();
+    IOService_registerService(s, 0);
+    return 1;
+}
+
+static IOReturn usbsvc_newUC(struct usbsvc *s, task_t task, void *sec, uint32_t type, void **out)
+{
+    (void)s;
+    if (!mux_lock)
+        mux_lock = IOLockAlloc();
+    lck_mtx_lock(mux_lock);
+    int busy = (active_uc != 0);
+    lck_mtx_unlock(mux_lock);
+    if (busy)
+        return (IOReturn)0xe00002c5u; /* kIOReturnBusy / Exclusive */
+    struct usbuc *u = usbuc_alloc(&usbuc_meta);
+    if (!u)
+        return kIOReturnNoMemory;
+    if (!usbuc_initWithTask(u, task, sec, type) || !IOService_attach(u, s) || !usbuc_start(u, s)) {
+        os_release(u);
+        return kIOReturnError;
+    }
+    *out = u;
+    return kIOReturnSuccess;
+}
+
+static struct usbsvc *usbsvc_d1(struct usbsvc *s) { IOService_dtor(s); return s; }
+static void usbsvc_d0(struct usbsvc *s) { IOService_dtor(s); OSObject_delete(s, sizeof(*s)); }
+static void *usbsvc_alloc(const void *meta)
+{
+    (void)meta;
+    struct usbsvc *s = OSObject_new(sizeof(*s));
+    if (!s) return 0;
+    bzero(s, sizeof(*s));
+    IOService_ctor(s, &usbsvc_meta);
+    s->vptr = usbsvc_vt;
+    OSMetaClass_instanceConstructed(&usbsvc_meta);
+    return s;
+}
+
+void usb_meta_init(void)
+{
+    vfn *b = VT_SLOTS(IOUserClient_vtable);
+    for (int i = 0; i < VT_IOUSERCLIENT_SLOTS; i++) usbuc_vt[i] = b[i];
+    usbuc_vt[VT_D1] = (vfn)usbuc_d1;
+    usbuc_vt[VT_D0] = (vfn)usbuc_d0;
+    usbuc_vt[VT_GETMETACLASS] = (vfn)usbuc_getMeta;
+    usbuc_vt[VT_START] = (vfn)usbuc_start;
+    usbuc_vt[VT_INITWITHTASK3] = (vfn)usbuc_initWithTask;
+    usbuc_vt[VT_CLIENTCLOSE] = (vfn)usbuc_clientClose;
+    usbuc_vt[VT_EXTERNALMETHOD] = (vfn)usbuc_extMethod;
+    vfn *m = VT_SLOTS(OSMetaClass_vtable);
+    for (int i = 0; i < VT_META_SLOTS; i++) usbuc_meta_vt[i] = m[i];
+    usbuc_meta_vt[VT_META_ALLOC] = (vfn)usbuc_alloc;
+    OSMetaClass_ctor(&usbuc_meta, "MSMUSBUserClient", IOUserClient_gMetaClass, sizeof(struct usbuc));
+    usbuc_meta.vptr = usbuc_meta_vt;
+
+    vfn *sb = VT_SLOTS(IOService_vtable);
+    for (int i = 0; i < VT_IOSERVICE_SLOTS; i++) usbsvc_vt[i] = sb[i];
+    usbsvc_vt[VT_D1] = (vfn)usbsvc_d1;
+    usbsvc_vt[VT_D0] = (vfn)usbsvc_d0;
+    usbsvc_vt[VT_GETMETACLASS] = (vfn)usbsvc_getMeta;
+    usbsvc_vt[VT_START] = (vfn)usbsvc_start;
+    usbsvc_vt[VT_NEWUSERCLIENT4] = (vfn)usbsvc_newUC;
+    for (int i = 0; i < VT_META_SLOTS; i++) usbsvc_meta_vt[i] = m[i];
+    usbsvc_meta_vt[VT_META_ALLOC] = (vfn)usbsvc_alloc;
+    OSMetaClass_ctor(&usbsvc_meta, USB_MUX_CLASS, IOService_gMetaClass, sizeof(struct usbsvc));
+    usbsvc_meta.vptr = usbsvc_meta_vt;
+}
+
+void usb_meta_fini(void)
+{
+    OSMetaClass_dtor(&usbsvc_meta);
+    OSMetaClass_dtor(&usbuc_meta);
 }

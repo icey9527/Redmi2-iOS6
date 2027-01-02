@@ -39,6 +39,7 @@ static void kext_init(void)
 {
     sens_meta_init();
     vib_meta_init();
+    usb_meta_init();
     rtc_meta_init();
     show_init();
     cam_meta_init();
@@ -48,6 +49,7 @@ static void kext_fini(void)
 {
     cam_meta_fini();
     rtc_meta_fini();
+    usb_meta_fini();
     vib_meta_fini();
     sens_meta_fini();
 }

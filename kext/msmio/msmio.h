@@ -76,6 +76,8 @@ void vib_meta_fini(void);
 
 /* ---- usb.c: ChipIdea USB device mode (enumeration + mux bulk) ---- */
 void usb_start(void);               /* boot-arg msmusb=0 disables */
+void usb_meta_init(void);
+void usb_meta_fini(void);
 /* The usbmux bridge's rings: bytes from bulk OUT, bytes to bulk IN.
  * No user client reaches these yet (docs/USB-PLAN.md). */
 int usb_mux_read(uint8_t *dst, unsigned cap);

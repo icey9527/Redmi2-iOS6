@@ -565,6 +565,7 @@ static void kext_init(void)
     sens_meta_init();
 #endif
     vib_meta_init();
+    usb_meta_init();
 #ifdef WT88047
     cam_meta_init();
     mic_start();
@@ -579,6 +580,7 @@ static void kext_fini(void)
 #ifdef WT88047
     cam_meta_fini();
 #endif
+    usb_meta_fini();
     vib_meta_fini();
 #ifdef WT88047
     sens_meta_fini();
