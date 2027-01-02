@@ -142,9 +142,9 @@ static void sensor_power(int cam, int on)
         return;
     out(P_REAR_RESET, 0, 1);
     rpm_ldo(6, 1800000u, 100u, 1);      /* dovdd 1.8V (shared: never turn off) */
-    rpm_ldo(17, 2850000u, 10u, 1);      /* avdd 2.85V (never turn off) */
-    rpm_ldo(2, 1200000u, 10u, 1);       /* dvdd 1.2V */
-    rpm_ldo(10, 2800000u, 10u, 1);      /* vaf 2.8V */
+    rpm_ldo(17, 2850000u, 150u, 1);     /* avdd 2.85V (never turn off; active NPM) */
+    rpm_ldo(2, 1200000u, 100u, 1);      /* dvdd 1.2V (active NPM) */
+    rpm_ldo(10, 2800000u, 100u, 1);     /* vaf 2.8V (active NPM) */
     clocks_on();
     if (rcg(0x52000, 1, 1, 3, 100))     /* MCLK0: GPLL0 800M * 3 / 100 = 24.0 MHz */
         rcg(0x52000, 0, 0, 0, 0);
