@@ -12,6 +12,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
@@ -22,7 +23,20 @@
 #include "convert.h"
 
 #define CFSTR(s) ((CFStringRef)__builtin___CFStringMakeConstantString(s))
-#define LOG(...) syslog(LOG_WARNING, "h2isp: " __VA_ARGS__)
+static void h2isp_log_file(const char *msg)
+{
+    FILE *f = fopen("/private/var/surnia-h2isp.txt", "a");
+    if (!f)
+        return;
+    fprintf(f, "%s\n", msg);
+    fclose(f);
+}
+#define LOG(fmt, ...) do { \
+    char _lb[256]; \
+    snprintf(_lb, sizeof _lb, "h2isp: " fmt, ##__VA_ARGS__); \
+    syslog(LOG_WARNING, "%s", _lb); \
+    h2isp_log_file(_lb); \
+} while (0)
 
 /* ---- iOS's private interfaces ---- */
 
@@ -64,7 +78,8 @@ K kFigCaptureStreamProperty_BufferQueue, kFigCaptureStreamProperty_StillImageBuf
     kFigCaptureStreamProperty_SupportedFormatsArray, kFigCaptureStreamProperty_FormatDescription, kFigCaptureStreamProperty_FormatIndex,
     kFigCaptureStreamProperty_MaximumFrameRate, kFigCaptureStreamProperty_MinimumFrameRate, kFigCaptureStreamProperty_ModuleInfo,
     kFigCaptureStreamProperty_PortType, kFigCaptureStreamProperty_AttachRAW, kFigCaptureStreamProperty_FastSwitchMode,
-    kFigCaptureStreamProperty_StillImageCaptureNow, kFigCaptureStreamProperty_AdditionalPTSOffset;
+    kFigCaptureStreamProperty_StillImageCaptureNow, kFigCaptureStreamProperty_AdditionalPTSOffset,
+    kFigCaptureStreamProperty_FlashMode, kFigCaptureStreamProperty_TorchLevel;
 K kFigCapturePortType_Camera, kFigCapturePortType_FrontFacingCamera, kFigCapturePropertyValue_SensorID,
     kFigCapturePropertyValue_ModuleIntegratorInfo;
 K kFigCapturePropertyTypeKey, kFigCapturePropertyType_Number, kFigCapturePropertyType_BufferQueue, kFigCapturePropertyType_Collection,
@@ -419,6 +434,8 @@ static CFDictionaryRef stream_supported(void)
     describe(d, kFigCaptureStreamProperty_ModuleInfo, kFigCapturePropertyType_Collection, r);
     describe(d, kFigCaptureStreamProperty_PortType, kFigCapturePropertyType_String, r);
     describe(d, kFigCaptureStreamProperty_StillImageCaptureNow, kFigCapturePropertyType_Boolean, w);
+    describe(d, kFigCaptureStreamProperty_FlashMode, kFigCapturePropertyType_Number, w);
+    describe(d, kFigCaptureStreamProperty_TorchLevel, kFigCapturePropertyType_Number, w);
     return d;
 }
 

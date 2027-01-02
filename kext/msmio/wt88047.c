@@ -553,8 +553,17 @@ static void wt_thread(void *arg, int wr_res)
     }
 }
 
+#ifdef WT88047
+/* WT88047 has no STM32 sensor hub; never probe GPIO 115/120 via hub.c. */
+void hub_start(void) {}
+void hub_set_interval(int kind, uint32_t us) { (void)kind; (void)us; }
+#endif
+
 static void kext_init(void)
 {
+#ifdef WT88047
+    sens_meta_init();
+#endif
     vib_meta_init();
 #ifdef WT88047
     cam_meta_init();
@@ -571,6 +580,9 @@ static void kext_fini(void)
     cam_meta_fini();
 #endif
     vib_meta_fini();
+#ifdef WT88047
+    sens_meta_fini();
+#endif
 }
 
 __attribute__((used, section(".mod_init_func"))) static void (*const init_fn)(void) = kext_init;
