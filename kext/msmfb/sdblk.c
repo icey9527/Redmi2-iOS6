@@ -112,6 +112,27 @@ extern uint32_t sd_emmc_wmin;
 volatile uint32_t sd_stats[6];
 
 #define EMMC_VOFF 2048u
+#define EMMC_LOG_REL (8388608u + 2048u) /* 4 GiB + 1 MiB past p30 start */
+#define EMMC_LOG_SECS BOUNCE_BLOCKS     /* 128 sectors = 64 KiB */
+#define EMMC_KMSGBUF ((const volatile uint32_t *)0x802e8ef8u)
+
+static volatile int emmc_log_due;
+static uint32_t emmc_log_seq, emmc_log_last_w;
+
+static void emmc_log_timer(void *arg, int wait_result)
+{
+    struct sdblk *b = arg;
+    (void)wait_result;
+    for (;;) {
+        IOSleep(2000);
+        if (!b->s.ready)
+            continue;
+        lck_mtx_lock(b->s.lock);
+        emmc_log_due = 1;
+        lck_mtx_unlock(b->s.lock);
+        IOLockWakeup(b->s.lock, &b->s.head, 1);
+    }
+}
 
 static int emmc_virt(const struct sdblk *b)
 {
@@ -135,6 +156,52 @@ static void put_le32(uint8_t *p, uint32_t v)
     p[1] = (uint8_t)(v >> 8);
     p[2] = (uint8_t)(v >> 16);
     p[3] = (uint8_t)(v >> 24);
+}
+
+static void emmc_log_flush(struct sdblk *b)
+{
+    if (!emmc_virt(b) ||
+        b->s.h.sectors <= (uint64_t)sd_emmc_wmin + EMMC_LOG_REL + EMMC_LOG_SECS + 34u)
+        return;
+    uint32_t magic = EMMC_KMSGBUF[0], sz = EMMC_KMSGBUF[1], w = EMMC_KMSGBUF[2];
+    const volatile uint8_t *ring = (const volatile uint8_t *)(uintptr_t)EMMC_KMSGBUF[4];
+    if (magic != 0x063061u || sz < 256u || sz > 0x400000u || w >= sz || !ring)
+        return;
+    if (emmc_log_seq != 0 && w == emmc_log_last_w)
+        return;
+
+    const uint32_t cap = BOUNCE_BYTES - 512u;
+    uint32_t want = sz < cap ? sz : cap;
+    uint32_t start = w >= want ? (w - want) : (sz - (want - w));
+    uint8_t *out = b->s.bounce;
+    bzero(out, BOUNCE_BYTES);
+    uint32_t n = 0;
+    uint32_t idx = start;
+    for (uint32_t i = 0; i < want; i++) {
+        uint8_t c = ring[idx];
+        if (++idx >= sz)
+            idx = 0;
+        if (c)
+            out[512u + n++] = c;
+    }
+
+    uint32_t up_ms = (uint32_t)(mach_absolute_time() / 19200u);
+    emmc_log_seq++;
+    emmc_log_last_w = w;
+    out[0] = 'I'; out[1] = '6'; out[2] = 'L'; out[3] = 'G';
+    put_le32(out + 4, 1u);
+    put_le32(out + 8, emmc_log_seq);
+    put_le32(out + 12, sz);
+    put_le32(out + 16, w);
+    put_le32(out + 20, n);
+    put_le32(out + 24, up_ms);
+    put_le32(out + 28, sz > cap ? 1u : 0u);
+    sdhc_write(&b->s.h, (uint64_t)sd_emmc_wmin + EMMC_LOG_REL, EMMC_LOG_SECS, out);
+    /* Also keep the last 32 snapshots (8 KiB each, 256 KiB total) right after
+     * the primary slot so boot-time lines survive iOS 6's 4 KiB kmsgbuf wrap. */
+    uint64_t hist_lba = (uint64_t)sd_emmc_wmin + EMMC_LOG_REL + EMMC_LOG_SECS +
+                        (uint64_t)((emmc_log_seq - 1u) & 31u) * 16u;
+    sdhc_write(&b->s.h, hist_lba, 16u, out);
 }
 
 static IOReturn run(struct sdblk *b, struct sd_req *r, int write)
@@ -299,30 +366,45 @@ card_ready:
     IORegistryEntry_setPropertyNum(b, "msm-bus-width", b->s.h.bus_width, 32);
     b->s.ready = 1;
     IOService_registerService(b, 0);
+    if (emmc_virt(b)) {
+        void *lth = 0;
+        if (kernel_thread_start(emmc_log_timer, b, &lth) == 0)
+            thread_deallocate(lth);
+        emmc_log_due = 1;
+    }
 
     for (;;) {
         lck_mtx_lock(b->s.lock);
-        while (!b->s.head)
+        while (!b->s.head && !(emmc_log_due && emmc_virt(b)))
             IOLockSleep(b->s.lock, &b->s.head, THREAD_UNINT);
         struct sd_req *r = b->s.head;
-        b->s.head = r->next;
-        if (!b->s.head)
-            b->s.tail = 0;
+        if (r) {
+            b->s.head = r->next;
+            if (!b->s.head)
+                b->s.tail = 0;
+        }
+        int do_log = emmc_log_due && emmc_virt(b);
+        if (do_log)
+            emmc_log_due = 0;
         lck_mtx_unlock(b->s.lock);
 
-        int write = r->count & 0x80000000u ? 1 : 0;
-        r->count &= 0x7FFFFFFFu;
-        uint32_t t0 = (uint32_t)mach_absolute_time() | 1u;
-        sd_stats[5] = t0;
-        IOReturn rc = run(b, r, write);
-        sd_stats[5] = 0;
-        sd_stats[4] += ((uint32_t)mach_absolute_time() - t0) >> 8;
-        sd_stats[2 + write] += r->count;
-        sd_stats[1]++;
-        struct storage_completion c = r->done;
-        uint64_t bytes = rc == kIOReturnSuccess ? (uint64_t)r->count * 512u : 0;
-        IOFree(r, sizeof(*r));
-        complete(&c, rc, bytes);
+        if (r) {
+            int write = r->count & 0x80000000u ? 1 : 0;
+            r->count &= 0x7FFFFFFFu;
+            uint32_t t0 = (uint32_t)mach_absolute_time() | 1u;
+            sd_stats[5] = t0;
+            IOReturn rc = run(b, r, write);
+            sd_stats[5] = 0;
+            sd_stats[4] += ((uint32_t)mach_absolute_time() - t0) >> 8;
+            sd_stats[2 + write] += r->count;
+            sd_stats[1]++;
+            struct storage_completion c = r->done;
+            uint64_t bytes = rc == kIOReturnSuccess ? (uint64_t)r->count * 512u : 0;
+            IOFree(r, sizeof(*r));
+            complete(&c, rc, bytes);
+        }
+        if (do_log)
+            emmc_log_flush(b);
     }
 }
 

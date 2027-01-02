@@ -40,6 +40,7 @@
 #define GCC_USB_HS_AHB_CBCR     (GCC_BASE + 0x41008u)
 #define GCC_USB_HS_SYSTEM_CMD   (GCC_BASE + 0x41010u)
 #define GCC_USB_HS_SYSTEM_CFG   (GCC_BASE + 0x41014u)
+#define GCC_USB2A_PHY_BCR       (GCC_BASE + 0x41028u)
 #define GCC_USB2A_PHY_SLEEP_CBCR (GCC_BASE + 0x4102cu)
 #define GCC_USB_HS_PHY_CFG_CBCR (GCC_BASE + 0x41030u)
 #define GCC_CBCR_ENABLE         (1u << 0)
@@ -77,6 +78,8 @@ static int force_fs;                    /* msmusbfs=1 */
 
 static uint32_t n_reset, n_setup, n_stall, n_mux_rx, n_mux_tx, n_err;
 static int mux_logged;
+static uint32_t hb_cap, hb_portsc0, hb_tick, hb_vp, hb_phyc;
+static int hb_r7, hb_r13, hb_vid, hb_pid, hb_func, hb_otg, hb_misc, hb_stage;
 
 /* Bulk rings for the future usbmux bridge. Single producer/consumer
  * each (this thread vs the bridge), indices only move forward. */
@@ -125,17 +128,20 @@ static int ulpi_wait(uint32_t mask)
 }
 static int ulpi_read(unsigned reg)
 {
-    wr(CI_ULPI_VIEWPORT, CI_ULPI_WAKEUP | CI_ULPI_WRITE);
+    wr(CI_ULPI_VIEWPORT, CI_ULPI_WAKEUP);
     if (ulpi_wait(CI_ULPI_WAKEUP))
         return -1;
     wr(CI_ULPI_VIEWPORT, CI_ULPI_RUN | ((reg & 0xffu) << 16));
     if (ulpi_wait(CI_ULPI_RUN))
         return -1;
-    return (int)((rd(CI_ULPI_VIEWPORT) >> 8) & 0xffu);
+    uint32_t vp = rd(CI_ULPI_VIEWPORT);
+    if (reg == 0)
+        hb_vp = vp;
+    return (int)((vp >> 8) & 0xffu);
 }
 static int ulpi_write(unsigned reg, unsigned val)
 {
-    wr(CI_ULPI_VIEWPORT, CI_ULPI_WAKEUP | CI_ULPI_WRITE);
+    wr(CI_ULPI_VIEWPORT, CI_ULPI_WAKEUP);
     if (ulpi_wait(CI_ULPI_WAKEUP))
         return -1;
     wr(CI_ULPI_VIEWPORT,
@@ -477,8 +483,9 @@ static void poll_hw(void)
     }
     if (sts & (CI_STS_UEI | CI_STS_SLI | CI_STS_PCI)) {
         if (n_err++ < 16)
-            IOLog("msmusb: sts %08x portsc %08x stat %08x\n", sts,
-                  rd(CI_PORTSC), rd(CI_ENDPTSTAT));
+            IOLog("msmusb: sts %08x portsc %08x stat %08x func %02x otg %02x misc %02x\n",
+                  sts, rd(CI_PORTSC), rd(CI_ENDPTSTAT),
+                  ulpi_read(ULPI_FUNC_CTRL), ulpi_read(ULPI_OTG_CTRL), ulpi_read(0x96));
         wr(CI_USBSTS, sts & (CI_STS_UEI | CI_STS_SLI | CI_STS_PCI));
     } else if (sts & CI_STS_UI) {
         wr(CI_USBSTS, CI_STS_UI);
@@ -534,18 +541,24 @@ static int clocks_on(void)
 
 static int phy_init(void)
 {
-    /* phy-qcom-8x16-usb.c phy_8x16_init, in its order. The GCC
-     * USB2A_PHY_BCR pulse it does between the ULPI sequence and POR is
-     * skipped: that BCR's offset is not verified for msm8916 here, and
-     * the POR pulse below is the documented PHY reset. */
+    /* phy-qcom-8x16-usb.c phy_8x16_init: vendor sequence, then GCC USB2A_PHY_BCR
+     * (0x41028) reset pulse, then HSPHY POR pulse. */
     static const uint8_t seq[4] = { 0x44, 0x6b, 0x24, 0x13 };
     for (unsigned i = 0; i < 4; i++)
         if (ulpi_write(ULPI_EXT_VENDOR + i, seq[i]))
             return -1;
+    gcc_wr(GCC_USB2A_PHY_BCR, 1);
+    IODelay(100);
+    gcc_wr(GCC_USB2A_PHY_BCR, 0);
+    IODelay(100);
     wr(CI_HSPHY_CTRL, rd(CI_HSPHY_CTRL) | CI_HSPHY_POR_ASSERT);
     IODelay(20);
     wr(CI_HSPHY_CTRL, rd(CI_HSPHY_CTRL) & ~CI_HSPHY_POR_ASSERT);
     IODelay(20);
+    /* Re-apply vendor init after PHY BCR reset (matches mainline). */
+    for (unsigned i = 0; i < 4; i++)
+        ulpi_write(ULPI_EXT_VENDOR + i, seq[i]);
+    hb_phyc = rd(CI_HSPHY_CTRL);
     wr(CI_AHBBURST, 0);
     wr(CI_AHBMODE, 8);
     wr(CI_GENCONFIG, rd(CI_GENCONFIG) & ~CI_GENCONFIG_TXFIFO_IDLE_FORCE_DIS);
@@ -563,12 +576,13 @@ static int phy_init(void)
     int func = ulpi_read(ULPI_FUNC_CTRL);
     if (func < 0)
         return -1;
-    func &= ~(ULPI_FUNC_OPMODE_MASK | ULPI_FUNC_XCVRSEL_MASK);
-    func |= ULPI_FUNC_TERMSELECT | ULPI_FUNC_SUSPENDM;
+    func &= ~(ULPI_FUNC_OPMODE_MASK | ULPI_FUNC_XCVRSEL_MASK | ULPI_FUNC_TERMSELECT);
+    func |= ULPI_FUNC_SUSPENDM;
     if (ulpi_write(ULPI_FUNC_CTRL, (unsigned)func))
         return -1;
     int vid = ulpi_read(0), pid = ulpi_read(2), otg = ulpi_read(ULPI_OTG_CTRL);
     func = ulpi_read(ULPI_FUNC_CTRL);
+    hb_vid = vid; hb_pid = pid; hb_func = func; hb_otg = otg; hb_misc = ulpi_read(0x96);
     IOLog("msmusb: phy ulpi vid %02x pid %02x func %02x otg %02x ctrl %08x\n",
           vid, pid, func, otg, rd(CI_HSPHY_CTRL));
     return 0;
@@ -583,14 +597,18 @@ static int gadget_start(void)
      * the mic bias to 3.3 V. vddcx is the CPU rail (pm8916_s1), on. */
     int r7 = rpm_ldo(7, 1800000u, 50u, 1);
     int r13 = rpm_ldo(13, 3075000u, 100u, 1);
+    hb_r7 = r7; hb_r13 = r13; hb_stage = 1;
     IOLog("msmusb: rpm l7 %d l13 %d\n", r7, r13);
     if (clocks_on()) {
+        hb_stage = -1;
         log_gcc("clocks failed");
         return -1;
     }
+    hb_stage = 2;
     log_gcc("clocks on");
+    hb_cap = rd(CI_CAPLENGTH);
     IOLog("msmusb: cap %08x hcs %08x dcc %08x cmd %08x sts %08x mode %08x portsc %08x\n",
-          rd(CI_CAPLENGTH), rd(CI_HCSPARAMS), rd(CI_DCCPARAMS), rd(CI_USBCMD),
+          hb_cap, rd(CI_HCSPARAMS), rd(CI_DCCPARAMS), rd(CI_USBCMD),
           rd(CI_USBSTS), rd(CI_USBMODE), rd(CI_PORTSC));
 
     /* Controller reset: GCC BCR pulse, then the core's own reset. */
@@ -605,6 +623,8 @@ static int gadget_start(void)
         return -1;
     }
     wr(CI_USBMODE, CI_MODE_DEVICE | CI_MODE_SLOM);
+    /* Select ULPI PHY (PTS = 2, bits 31:30 = 10) before touching ULPI viewport. */
+    wr(CI_PORTSC, (rd(CI_PORTSC) & ~0xc0000000u) | 0x80000000u);
     wr(CI_USBINTR, 0);                          /* polled */
     wr(CI_USBSTS, rd(CI_USBSTS));
 
@@ -642,8 +662,10 @@ static int gadget_start(void)
         wr(CI_PORTSC, rd(CI_PORTSC) | CI_PORTSC_PFSC);
     wr(CI_USBCMD, rd(CI_USBCMD) | CI_CMD_RUN);
     running = 1;
+    hb_stage = 4;
+    hb_portsc0 = rd(CI_PORTSC);
     IOLog("msmusb: gadget up, waiting for host reset (cmd %08x portsc %08x)\n",
-          rd(CI_USBCMD), rd(CI_PORTSC));
+          rd(CI_USBCMD), hb_portsc0);
     return 0;
 }
 
@@ -666,13 +688,17 @@ static void gadget_stop(const char *why)
 
 static int vbus_present(void)
 {
-    uint8_t u10 = 0, u10b = 0;
+    uint8_t u09 = 0, u10 = 0, u09b = 0, u10b = 0;
     if (spmi_read(0, 0x1310, &u10))
         return -1;
+    spmi_read(0, 0x1309, &u09);
     IOSleep(10);
     if (spmi_read(0, 0x1310, &u10b))
         return -1;
-    return ((u10 & 2u) && (u10b & 2u)) ? 1 : 0;
+    spmi_read(0, 0x1309, &u09b);
+    int a = ((u10 & 2u) || ((u10 & 1u) && (u09 & 0x10u))) ? 1 : 0;
+    int b = ((u10b & 2u) || ((u10b & 1u) && (u09b & 0x10u))) ? 1 : 0;
+    return (a && b) ? 1 : 0;
 }
 static int id_high(void)
 {
@@ -781,6 +807,15 @@ static void usb_thread(void *arg, int wait_result)
             poll_hw();
             if (++since_check >= 100) {         /* cable check ~10x/s */
                 since_check = 0;
+                if (++hb_tick >= 100) {         /* heartbeat ~every 10 s */
+                    hb_tick = 0;
+                    IOLog("msmusb: hb stg=%d r=%d/%d cap=%08x id=%02x:%02x vp=%08x phyc=%08x f/o/m=%02x/%02x/%02x "
+                          "p0=%08x p=%08x s=%08x c=%08x rst=%u set=%u err=%u\n",
+                          hb_stage, hb_r7, hb_r13, hb_cap, hb_vid & 0xff, hb_pid & 0xff,
+                          hb_vp, hb_phyc, hb_func & 0xff, hb_otg & 0xff, hb_misc & 0xff,
+                          hb_portsc0, rd(CI_PORTSC), rd(CI_USBSTS), rd(CI_USBCMD),
+                          n_reset, n_setup, n_err);
+                }
                 if (!force_mode) {
                     int vbus = vbus_present();
                     if (vbus == 0 || !id_high()) {
