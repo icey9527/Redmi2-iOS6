@@ -94,7 +94,7 @@ int flash_set(int mode, uint32_t ms)
     apply_locked();
     LOG("mode %d%s%u ms (en=%u flash=%u)", (int)state.mode,
         mode == FLASH_PULSE ? " pulse " : " ", used,
-        (unsigned)(gpio_en[1] & 1u), (unsigned)(gpio_flash[1] & 1u));
+        (unsigned)((gpio_en[1] >> 1) & 1u), (unsigned)((gpio_flash[1] >> 1) & 1u));
     lck_mtx_unlock(lock);
     return (int)state.mode;
 }

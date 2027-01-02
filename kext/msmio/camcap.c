@@ -99,7 +99,7 @@ static int rear_configure(int full)
         rear_table(ov8865_binning_mode, sizeof ov8865_binning_mode / sizeof ov8865_binning_mode[0]) ||
         rear_table(ov8865_binning, sizeof ov8865_binning / sizeof ov8865_binning[0]))
         return -1;
-    return rear_exposure(620u, 64u, 1248u);
+    return rear_exposure(1200u, 128u, 1248u);
 }
 #else
 static int rear_configure(int full)
