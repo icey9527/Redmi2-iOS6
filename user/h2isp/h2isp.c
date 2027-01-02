@@ -693,7 +693,6 @@ static void photo_result(CFTypeRef center, void *me, CFStringRef name, CFTypeRef
  * hooked with the card's Substrate when that is there) with their places, and the live source's own flags. */
 static volatile uint64_t photo_until;
 static volatile int photo_lines;
-static CFTypeRef photo_source;
 
 static int photo_say(void)
 {
@@ -714,11 +713,6 @@ static int32_t fig_error_said(int32_t e, int a, int b, int c, int d, int f, int 
     return fig_error(e, a, b, c, d, f, g);
 }
 
-static void photo_state(const char *when)
-{
-    (void)when; /* Removed unchecked 0x1dc CMBufferQueueRef dereference & cross-thread photo_source UAF. */
-}
-
 static void photo_step(CFTypeRef center, void *me, CFStringRef name, CFTypeRef object, CFDictionaryRef info)
 {
     (void)center; (void)name; (void)object; (void)info;
@@ -733,7 +727,6 @@ static void photo_step(CFTypeRef center, void *me, CFStringRef name, CFTypeRef o
 
 static void photo_tick(void)
 {
-    (void)photo_source;
 }
 
 /* Photos need two pictures made from the preview's: BGRA for iOS's software JPEG encoder and a small
