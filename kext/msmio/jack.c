@@ -188,7 +188,9 @@ static void mbhc_setup(void)
     rpm_ldo(13, 3075000u, 25u, 1);      /* vdd-micbias for MBHC */
     a(MBHC_DIG_CLK_CTL, 0x08, 0x08);    /* MBHC clock FIRST before DET/FSM writes */
     a(MBHC_MICB_2_EN, 0x20, 0);         /* clear MICB_2 pull-down (BIT(5)!) */
-    a(MBHC_DET_CTL_1, 0xff, MBHC_DET_CTL_1_VAL);
+    uint32_t det1 = MBHC_DET_CTL_1_VAL;
+    PE_parse_boot_argn("mbhc_det1", &det1, sizeof det1);
+    a(MBHC_DET_CTL_1, 0xff, (uint8_t)det1);
     a(MBHC_DET_CTL_2, 0xff, MBHC_DET_CTL_2_VAL);
     a(MBHC_DBNC_TIMER, 0xff, MBHC_DBNC_VAL);
     for (unsigned i = 0; i < 5; i++)
@@ -225,13 +227,24 @@ static void jack_thread(void *arg, int wait_result)
     mbhc_setup();
     int force = 0;
     PE_parse_boot_argn("msmjack", &force, sizeof force);
-    if (force == 1 || force == 2) {     /* route test without detection */
+    if (force == 1 || force == 2) {     /* route test without detection, still log MBHC */
         LOG("boot-arg msmjack=%d: forcing %s route", force,
             force == 1 ? "headphones" : "speaker");
         route_wt(force == 1);
         audio_jack(force == 1);
-        for (;;)
-            IOSleep(60000);
+        uint8_t prev = 0xff;
+        for (;;) {
+            IOSleep(250);
+            uint8_t rt = ard(MBHC_INT_RT_STS);
+            uint8_t lat = ard(MBHC_INT_LATCH_STS);
+            if (rt != prev || (lat & 0xf8u)) {
+                LOG("msmjack=%d MBHC rt=%02x lat=%02x det1=%02x r1=%02x",
+                    force, rt, lat, ard(MBHC_DET_CTL_1), ard(MBHC_RESULT_1));
+                prev = rt;
+                if (lat & 0xf8u)
+                    spmi_write(PM8916_SID_1, MBHC_INT_LATCH_CLR, (uint8_t)(lat & 0xf8u));
+            }
+        }
     }
     struct jack_state s = { 0, -1, 0, 0, -1, 0, -1 };
     uint8_t last_rt = 0xff;
