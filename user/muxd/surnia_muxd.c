@@ -430,8 +430,21 @@ int main(void)
 
             if ((re & POLLOUT) && c->to_sock_len > 0 && !c->connecting) {
                 ssize_t s = send(c->fd, c->to_sock, c->to_sock_len, 0);
-                mlog("surnia_muxd: send %u len=%zu rc=%d e=%d\n",
-                     (unsigned)c->dport, c->to_sock_len, (int)s, s < 0 ? errno : 0);
+                if (c->dport == USBMUX_LOCKDOWN_PORT) {
+                    char pre[81];
+                    size_t pn = c->to_sock_len < 80 ? c->to_sock_len : 80;
+                    for (size_t k = 0; k < pn; k++) {
+                        uint8_t ch = c->to_sock[k];
+                        pre[k] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+                    }
+                    pre[pn] = 0;
+                    mlog("surnia_muxd: send %u len=%zu rc=%d e=%d [%02x%02x%02x%02x] %s\n",
+                         (unsigned)c->dport, c->to_sock_len, (int)s, s < 0 ? errno : 0,
+                         c->to_sock[0], c->to_sock[1], c->to_sock[2], c->to_sock[3], pre);
+                } else {
+                    mlog("surnia_muxd: send %u len=%zu rc=%d e=%d\n",
+                         (unsigned)c->dport, c->to_sock_len, (int)s, s < 0 ? errno : 0);
+                }
                 if (s > 0) {
                     size_t rem = c->to_sock_len - (size_t)s;
                     if (rem)
